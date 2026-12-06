@@ -1,0 +1,152 @@
+{
+  "run_id": "live_17e97682",
+  "source_id": "VIAL_01",
+  "dest_station": "dispensing",
+  "sim_time": 30.517999999993965,
+  "grasp_verified": true,
+  "transfer_verified": true,
+  "release_verified": true,
+  "peak_contact_force_n": 5.518,
+  "final_vial_pos": [
+    0.04681597240429914,
+    0.30985665143122637,
+    0.7897634858620354
+  ],
+  "final_sample_state": "VERIFIED",
+  "samples": [
+    {
+      "sample_id": "BEAKER_01",
+      "run_id": "live_17e97682",
+      "container_type": "beaker",
+      "reagent": "Buffer_PBS",
+      "initial_volume_ul": 200.0,
+      "current_volume_ul": 200.0,
+      "location": "mixing",
+      "state": "VALID",
+      "contaminated": 0,
+      "process_completed": 0,
+      "experimental_validity": 1,
+      "updated_at": 1796385777.8350482
+    },
+    {
+      "sample_id": "TUBE_01",
+      "run_id": "live_17e97682",
+      "container_type": "test_tube",
+      "reagent": "Target_Mix_1",
+      "initial_volume_ul": 0.0,
+      "current_volume_ul": 0.0,
+      "location": "dispensing",
+      "state": "VALID",
+      "contaminated": 0,
+      "process_completed": 0,
+      "experimental_validity": 1,
+      "updated_at": 1796385777.8350482
+    },
+    {
+      "sample_id": "VIAL_01",
+      "run_id": "live_17e97682",
+      "container_type": "vial",
+      "reagent": "Reagent_A_HCl_0.1M",
+      "initial_volume_ul": 500.0,
+      "current_volume_ul": 500.0,
+      "location": "dispensing",
+      "state": "VERIFIED",
+      "contaminated": 0,
+      "process_completed": 1,
+      "experimental_validity": 1,
+      "updated_at": 1796385806.8385205
+    },
+    {
+      "sample_id": "VIAL_02",
+      "run_id": "live_17e97682",
+      "container_type": "vial",
+      "reagent": "Reagent_B_NaOH_0.1M",
+      "initial_volume_ul": 500.0,
+      "current_volume_ul": 500.0,
+      "location": "storage",
+      "state": "VALID",
+      "contaminated": 0,
+      "process_completed": 0,
+      "experimental_validity": 1,
+      "updated_at": 1796385777.8350482
+    },
+    {
+      "sample_id": "VIAL_03",
+      "run_id": "live_17e97682",
+      "container_type": "vial",
+      "reagent": "Indicator_Phenolphthalein",
+      "initial_volume_ul": 350.0,
+      "current_volume_ul": 350.0,
+      "location": "storage",
+      "state": "VALID",
+      "contaminated": 0,
+      "process_completed": 0,
+      "experimental_validity": 1,
+      "updated_at": 1796385777.8350482
+    }
+  ],
+  "audit_trail": [
+    {
+      "event_id": "bbf1eaf0-8978-40d0-b2dc-7b5923fdb658",
+      "run_id": "live_17e97682",
+      "sample_id": "VIAL_01",
+      "timestamp": 1796385777.8497844,
+      "event_type": "SAMPLE_REGISTERED",
+      "actor": "IntegrityLedger",
+      "previous_state": null,
+      "new_state": "VALID",
+      "details": {
+        "station": "storage",
+        "initial_volume_ul": 500.0
+      }
+    },
+    {
+      "event_id": "63f1b2c6-cb27-4832-90a1-7d146207a94c",
+      "run_id": "live_17e97682",
+      "sample_id": "VIAL_01",
+      "timestamp": 1796385777.878434,
+      "event_type": "TRANSFER_STARTED",
+      "actor": "SimPlugin",
+      "previous_state": "VALID",
+      "new_state": "VALID",
+      "details": {
+        "dest_station": "dispensing",
+        "fault_injection": "DISABLED"
+      }
+    },
+    {
+      "event_id": "685719ec-c8d6-4d75-bfe8-3ea2f6e7ef39",
+      "run_id": "live_17e97682",
+      "sample_id": "VIAL_01",
+      "timestamp": 1796385806.8009644,
+      "event_type": "PICK_AND_PLACE",
+      "actor": "RobotController",
+      "previous_state": "VALID",
+      "new_state": "VALID",
+      "details": {
+        "grasp_verified": true,
+        "transfer_verified": true,
+        "release_verified": true,
+        "peak_force_n": 5.518
+      }
+    },
+    {
+      "event_id": "63d113ed-17dd-4506-a3f3-ed260abd1192",
+      "run_id": "live_17e97682",
+      "sample_id": "VIAL_01",
+      "timestamp": 1796385806.849776,
+      "event_type": "INDEPENDENT_VERIFICATION",
+      "actor": "IndependentVerifier",
+      "previous_state": "VALID",
+      "new_state": "VERIFIED",
+      "details": {
+        "experiment_valid": true,
+        "final_pos": [
+          0.04681597240429914,
+          0.30985665143122637,
+          0.7897634858620354
+        ]
+      }
+    }
+  ]
+}

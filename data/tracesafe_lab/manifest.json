@@ -1,0 +1,15 @@
+{
+  "total_trajectories": 3240,
+  "nominal_count": 540,
+  "fault_scenarios": 18,
+  "held_out_scenarios": [
+    "F16",
+    "F17",
+    "F18"
+  ],
+  "splits": {
+    "train": 2232,
+    "test_seen": 558,
+    "test_unseen": 450
+  }
+}
