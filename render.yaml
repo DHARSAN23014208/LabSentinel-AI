@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: labsentinel-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn labsentinel.api.server:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: LABSENTINEL_SECRET_KEY
+        generateValue: true
+      - key: LABSENTINEL_NODE_TOKEN
+        generateValue: true
+      - key: LABSENTINEL_CORS_ORIGINS
+        value: https://labsentinel-dashboard.onrender.com
+
+  - type: web
+    name: labsentinel-dashboard
+    runtime: static
+    buildCommand: cd dashboard && npm install && npm run build
+    staticPublishPath: dashboard/dist
+    routes:
+      - type: rewrite
+        source: /api/*
+        destination: https://labsentinel-api.onrender.com/api/*
+      - type: rewrite
+        source: /*
+        destination: /index.html

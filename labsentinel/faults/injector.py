@@ -105,6 +105,7 @@ class FaultInjector:
             controller.force_gripper_open = True
             controller.set_gripper(closed=False, steps=15)
         elif code == "F05":  # Gripper slip
+            controller.slip_fault_active = True
             controller.set_gripper(closed=False, steps=10)
             self._nudge_body(model, data, body_name, [0.0, 0.03 * scale, -0.02])
         elif code == "F06":  # Dropped sample

@@ -87,7 +87,12 @@ def test_fastapi_endpoints() -> None:
     assert r_health.status_code == 200
     assert r_health.json()["faults_supported"] == 18
 
-    r_ep = client.post("/api/episode/run", json={"fault_code": "F01", "severity": "MEDIUM", "seed": 42})
+    r_login = client.post("/api/auth/login", json={"username": "researcher", "password": "Research!2026"})
+    assert r_login.status_code == 200
+    tok = r_login.json()["token"]
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    r_ep = client.post("/api/episode/run", json={"fault_code": "F01", "severity": "MEDIUM", "seed": 42}, headers=headers)
     assert r_ep.status_code == 200
     data = r_ep.json()
     assert data["diagnosis"]["failure_detected"] is True

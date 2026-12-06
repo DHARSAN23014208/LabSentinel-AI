@@ -68,6 +68,11 @@ class SimPlugin(plugin.SimPlugin):
     transfer_verified: bool = False
     release_verified: bool = False
     peak_force: float = 0.0
+    grasp_rel_local: np.ndarray | None = None
+    slip_detected: bool = False
+    slip_detected_step: int | None = None
+    slip_retry_count: int = 0
+    total_steps_in_transfer: int = 0
 
     controller: RobotController | None = None
     supervisor: SafetySupervisor | None = None
@@ -236,9 +241,11 @@ class SimPlugin(plugin.SimPlugin):
         place_xyz = np.array([sx + 0.04, sy - 0.02, sz + 0.045])
         hover_z = max(float(obj_pos[2]) + 0.16, 0.97)
 
+        low_lift_z = float(obj_pos[2]) + 0.045
         waypoints = [
             np.array([obj_pos[0], obj_pos[1], hover_z]),
             np.array([obj_pos[0], obj_pos[1], obj_pos[2] + 0.002]),
+            np.array([obj_pos[0], obj_pos[1], low_lift_z]),
             np.array([obj_pos[0], obj_pos[1], hover_z]),
             np.array([place_xyz[0], place_xyz[1], hover_z]),
             place_xyz,
@@ -255,11 +262,12 @@ class SimPlugin(plugin.SimPlugin):
             ("HOVER_SOURCE", "move", waypoints[0], 450),
             ("DESCEND_SOURCE", "move", waypoints[1], 320),
             ("GRASP_SOURCE", "grip", True, 160),
-            ("LIFT_SOURCE", "move", waypoints[2], 360),
-            ("TRANSPORT_DEST", "move", waypoints[3], 750),
-            ("LOWER_DEST", "move", waypoints[4], 360),
+            ("LOW_LIFT_TEST", "move", waypoints[2], 200),
+            ("LIFT_SOURCE", "move", waypoints[3], 320),
+            ("TRANSPORT_DEST", "move", waypoints[4], 750),
+            ("LOWER_DEST", "move", waypoints[5], 360),
             ("RELEASE_DEST", "grip", False, 90),
-            ("RETREAT_DEST", "move", waypoints[5], 280),
+            ("RETREAT_DEST", "move", waypoints[6], 280),
         ]
         self.transfer_active = True
         self.control_mode = "AUTONOMOUS"
@@ -271,6 +279,11 @@ class SimPlugin(plugin.SimPlugin):
         self.transfer_verified = False
         self.release_verified = False
         self.peak_force = 0.0
+        self.grasp_rel_local = None
+        self.slip_detected = False
+        self.slip_detected_step = None
+        self.slip_retry_count = 0
+        self.total_steps_in_transfer = 0
         self.last_status = "RUNNING"
         self.transfer_phase = self.phases[0][0]
         self.ledger.record_operation(
@@ -349,17 +362,90 @@ class SimPlugin(plugin.SimPlugin):
                 data.ctrl[idx] = q_ref[idx]
 
         self.phase_step += 1
+        self.total_steps_in_transfer += 1
+
+        # Continuous real-time slip & contact monitoring during holding phases
+        if pname in ("LOW_LIFT_TEST", "LIFT_SOURCE", "TRANSPORT_DEST") and self.grasp_rel_local is not None:
+            tl, tr = self.controller.get_touch_forces()
+            v_pos = self.controller.get_body_position(self.source_id.lower())
+            ee_pos = self.controller.get_ee_position()
+            ee_rot = data.site_xmat[self.controller.ee_site_id].reshape(3, 3)
+            cur_rel_local = ee_rot.T @ (v_pos - ee_pos)
+            slip_dist = float(np.linalg.norm(cur_rel_local - self.grasp_rel_local))
+            if slip_dist > 0.015 or tl < 0.15 or tr < 0.15:
+                self.slip_detected = True
+                self.slip_detected_step = self.total_steps_in_transfer
+                self.grasp_verified = False
+                self.ledger.record_operation(
+                    self.last_run_id,
+                    self.source_id,
+                    "GRIPPER_SLIP_DETECTED",
+                    "SimPlugin",
+                    new_state=SampleState.SUSPECT,
+                    details={"phase": pname, "slip_dist_m": round(slip_dist, 4), "tl": round(tl, 3), "tr": round(tr, 3)},
+                )
+                if v_pos[2] >= WORKBENCH_Z - 0.02 and self.slip_retry_count < 1:
+                    self.slip_retry_count += 1
+                    self.safety_message = f"Slip detected in {pname}; controlled regrasp attempt {self.slip_retry_count}"
+                    sx, sy, sz = STATIONS[self.dest_station]
+                    place_xyz = np.array([sx + 0.04, sy - 0.02, sz + 0.045])
+                    hover_z = max(float(v_pos[2]) + 0.16, 0.97)
+                    self.phases = [
+                        ("OPEN_GRIPPER", "grip", False, 60),
+                        ("HOVER_SOURCE", "move", np.array([v_pos[0], v_pos[1], hover_z]), 320),
+                        ("DESCEND_SOURCE", "move", np.array([v_pos[0], v_pos[1], v_pos[2] + 0.002]), 260),
+                        ("GRASP_SOURCE", "grip", True, 160),
+                        ("LOW_LIFT_TEST", "move", np.array([v_pos[0], v_pos[1], float(v_pos[2]) + 0.045]), 200),
+                        ("LIFT_SOURCE", "move", np.array([v_pos[0], v_pos[1], hover_z]), 320),
+                        ("TRANSPORT_DEST", "move", np.array([place_xyz[0], place_xyz[1], hover_z]), 750),
+                        ("LOWER_DEST", "move", place_xyz, 360),
+                        ("RELEASE_DEST", "grip", False, 90),
+                        ("RETREAT_DEST", "move", np.array([place_xyz[0], place_xyz[1], hover_z]), 280),
+                    ]
+                    self.phase_step = 0
+                    self.q_start = None
+                    self.q_goal = None
+                    self.grasp_rel_local = None
+                    return
+                else:
+                    self.transfer_active = False
+                    self.control_mode = "IDLE"
+                    self.transfer_phase = "QUARANTINED"
+                    self.last_status = "QUARANTINED"
+                    self.safety_message = "Slip recovery exhausted/unsafe; sample quarantined"
+                    self.ledger.record_operation(
+                        self.last_run_id,
+                        self.source_id,
+                        "SAMPLE_QUARANTINED",
+                        "SafetySupervisor",
+                        new_location="quarantine",
+                        new_state=SampleState.INVALID,
+                        contaminated=True,
+                        details={"reason": "slip_unrecoverable"},
+                    )
+                    return
+
         if self.phase_step >= pdur:
             tl, tr = self.controller.get_touch_forces()
             v_pos = self.controller.get_body_position(self.source_id.lower())
-            if pname == "LIFT_SOURCE":
-                self.grasp_verified = bool((tl + tr) > 0.02 or v_pos[2] > WORKBENCH_Z + 0.10)
+            ee_pos = self.controller.get_ee_position()
+            ee_rot = data.site_xmat[self.controller.ee_site_id].reshape(3, 3)
+            g_open = self.controller.get_gripper_opening()
+            if pname == "GRASP_SOURCE":
+                if tl > 0.25 and tr > 0.25 and 0.022 <= g_open <= 0.038:
+                    self.grasp_rel_local = ee_rot.T @ (v_pos - ee_pos)
+                    self.grasp_verified = True
+                else:
+                    self.grasp_verified = False
+            elif pname == "LOW_LIFT_TEST":
+                self.grasp_verified = bool(self.grasp_verified and tl > 0.20 and tr > 0.20 and v_pos[2] > WORKBENCH_Z + 0.06)
+            elif pname == "LIFT_SOURCE":
+                self.grasp_verified = bool(self.grasp_verified and tl > 0.20 and tr > 0.20 and v_pos[2] > WORKBENCH_Z + 0.12)
             elif pname == "LOWER_DEST":
                 sx, sy, _ = STATIONS[self.dest_station]
                 dist_xy = float(np.hypot(v_pos[0] - sx, v_pos[1] - sy))
                 self.transfer_verified = dist_xy < 0.12
             elif pname == "RETREAT_DEST":
-                g_open = self.controller.get_gripper_opening()
                 self.release_verified = bool(g_open > 0.04 and v_pos[2] > WORKBENCH_Z)
 
             self.phases.pop(0)

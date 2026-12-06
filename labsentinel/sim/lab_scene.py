@@ -97,10 +97,12 @@ def build_lab_spec(seed: int = 42, position_jitter_m: float = 0.0) -> mujoco.MjS
     spec.modelname = "labsentinel_chemical_lab"
     spec.compiler.degree = False
 
-    # Physics & solver options (strictly preserved)
+    # Physics & solver options (noslip_iterations eliminates pyramidal contact creep)
     spec.option.timestep = 0.002
     spec.option.gravity = [0.0, 0.0, -9.81]
     spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
+    spec.option.noslip_iterations = 4
+    spec.option.impratio = 10.0
 
     # Rendering quality & shadow settings
     spec.visual.global_.offwidth = 640
@@ -451,14 +453,14 @@ def _add_robot_arm(spec: mujoco.MjSpec, wb: mujoco.MjsBody, d_vis, d_col) -> Non
     lf.add_geom(name="left_finger_vis", type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.012, 0.004, 0.026], material="mat_stainless_steel", default=d_vis)
     lf.add_geom(name="left_finger_pad_vis", type=mujoco.mjtGeom.mjGEOM_BOX, pos=[0.0, -0.0035, -0.004], size=[0.011, 0.0012, 0.018], material="mat_rubber", default=d_vis)
     lf.add_geom(name="left_finger_col", type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.012, 0.004, 0.026], rgba=[0.75, 0.78, 0.82, 0.5], mass=0.05, friction=[1.4, 0.05, 0.01], default=d_col)
-    lf.add_site(name="touch_left", pos=[0.0, -0.004, 0.0], size=[0.010, 0.002, 0.020], rgba=[0.2, 0.9, 0.4, 0.3], group=4)
+    lf.add_site(name="touch_left", type=mujoco.mjtGeom.mjGEOM_BOX, pos=[0.0, -0.003, 0.0], size=[0.014, 0.006, 0.026], rgba=[0.2, 0.9, 0.4, 0.3], group=4)
 
     rf = j5_body.add_body(name="gripper_right_finger", pos=[0.0, -0.028, 0.055])
     rf.add_joint(name="j_finger_right", type=mujoco.mjtJoint.mjJNT_SLIDE, axis=[0.0, 1.0, 0.0], range=[0.0, 0.025], damping=0.5)
     rf.add_geom(name="right_finger_vis", type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.012, 0.004, 0.026], material="mat_stainless_steel", default=d_vis)
     rf.add_geom(name="right_finger_pad_vis", type=mujoco.mjtGeom.mjGEOM_BOX, pos=[0.0, 0.0035, -0.004], size=[0.011, 0.0012, 0.018], material="mat_rubber", default=d_vis)
     rf.add_geom(name="right_finger_col", type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.012, 0.004, 0.026], rgba=[0.75, 0.78, 0.82, 0.5], mass=0.05, friction=[1.4, 0.05, 0.01], default=d_col)
-    rf.add_site(name="touch_right", pos=[0.0, 0.004, 0.0], size=[0.010, 0.002, 0.020], rgba=[0.2, 0.9, 0.4, 0.3], group=4)
+    rf.add_site(name="touch_right", type=mujoco.mjtGeom.mjGEOM_BOX, pos=[0.0, 0.003, 0.0], size=[0.014, 0.006, 0.026], rgba=[0.2, 0.9, 0.4, 0.3], group=4)
 
     # Position actuators (strictly preserved)
     arm_gains = [
@@ -483,9 +485,9 @@ def _add_robot_arm(spec: mujoco.MjSpec, wb: mujoco.MjsBody, d_vis, d_col) -> Non
         act.dyntype = mujoco.mjtDyn.mjDYN_NONE
         act.gaintype = mujoco.mjtGain.mjGAIN_FIXED
         act.biastype = mujoco.mjtBias.mjBIAS_AFFINE
-        act.gainprm[0] = 140.0
-        act.biasprm[1] = -140.0
-        act.biasprm[2] = -14.0
+        act.gainprm[0] = 200.0
+        act.biasprm[1] = -200.0
+        act.biasprm[2] = -22.0
         act.ctrlrange = [0.0, 0.025]
 
     # Sensors (strictly preserved)

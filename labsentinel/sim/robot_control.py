@@ -34,6 +34,7 @@ class RobotController:
         self.ee_site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "ee_site")
         self.emergency_stopped = False
         self.force_gripper_open = False
+        self.slip_fault_active = False
         self.calibration_offset = np.zeros(3, dtype=float)
         self.joint_bias = np.zeros(len(ARM_JOINTS), dtype=float)
 
@@ -49,17 +50,26 @@ class RobotController:
     def get_gripper_opening(self) -> float:
         l_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, "j_finger_left")
         r_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, "j_finger_right")
-        # 0.0 -> open (28mm each side = 56mm), 0.025 -> closed
+        # 0.0 -> open (24mm each side = 48mm inner gap), 0.025 -> closed
         l_pos = self.data.qpos[self.model.jnt_qposadr[l_id]]
         r_pos = self.data.qpos[self.model.jnt_qposadr[r_id]]
-        return float(0.056 - (l_pos + r_pos))
+        return float(0.048 - (l_pos + r_pos))
 
     def get_touch_forces(self) -> Tuple[float, float]:
-        tl_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SENSOR, "touch_left_force")
-        tr_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SENSOR, "touch_right_force")
-        l_adr = self.model.sensor_adr[tl_id]
-        r_adr = self.model.sensor_adr[tr_id]
-        return float(self.data.sensordata[l_adr]), float(self.data.sensordata[r_adr])
+        lf_gid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "left_finger_col")
+        rf_gid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, "right_finger_col")
+        lf_force, rf_force = 0.0, 0.0
+        for i in range(self.data.ncon):
+            c = self.data.contact[i]
+            if c.geom1 == lf_gid or c.geom2 == lf_gid or c.geom1 == rf_gid or c.geom2 == rf_gid:
+                cf = np.zeros(6, dtype=float)
+                mujoco.mj_contactForce(self.model, self.data, i, cf)
+                fn = float(np.linalg.norm(cf[:3]))
+                if c.geom1 == lf_gid or c.geom2 == lf_gid:
+                    lf_force += fn
+                if c.geom1 == rf_gid or c.geom2 == rf_gid:
+                    rf_force += fn
+        return lf_force, rf_force
 
     def get_max_contact_force(self) -> float:
         max_f = 0.0
@@ -129,7 +139,12 @@ class RobotController:
         return q, bool(np.linalg.norm(target - self.forward_kinematics(q)) < tol * 3.0)
 
     def set_gripper(self, closed: bool, steps: int = 120, on_step: Optional[Callable[[int], None]] = None) -> None:
-        target = 0.015 if (closed and not self.force_gripper_open) else 0.0
+        if not closed or self.force_gripper_open:
+            target = 0.0
+        elif self.slip_fault_active:
+            target = 0.004
+        else:
+            target = 0.018
         self.data.ctrl[5] = target
         self.data.ctrl[6] = target
         for s in range(steps):

@@ -127,6 +127,7 @@ class RecoveryEngine:
             observer.force_camera_occluded = False
             observer.vision_noise_xy[:] = 0.0
             controller.force_gripper_open = False
+            controller.slip_fault_active = False
             controller.calibration_offset[:] = 0.0
             controller.joint_bias[:] = 0.0
 

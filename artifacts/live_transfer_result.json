@@ -1,22 +1,22 @@
 {
-  "run_id": "live_17e97682",
+  "run_id": "live_26cf9494",
   "source_id": "VIAL_01",
   "dest_station": "dispensing",
-  "sim_time": 30.517999999993965,
+  "sim_time": 53.66200000001962,
   "grasp_verified": true,
   "transfer_verified": true,
   "release_verified": true,
-  "peak_contact_force_n": 5.518,
+  "peak_contact_force_n": 10.174,
   "final_vial_pos": [
-    0.04681597240429914,
-    0.30985665143122637,
-    0.7897634858620354
+    0.04045534926828812,
+    0.3594978560793975,
+    0.8099873784960462
   ],
   "final_sample_state": "VERIFIED",
   "samples": [
     {
       "sample_id": "BEAKER_01",
-      "run_id": "live_17e97682",
+      "run_id": "live_26cf9494",
       "container_type": "beaker",
       "reagent": "Buffer_PBS",
       "initial_volume_ul": 200.0,
@@ -26,11 +26,11 @@
       "contaminated": 0,
       "process_completed": 0,
       "experimental_validity": 1,
-      "updated_at": 1796385777.8350482
+      "updated_at": 1796538644.2393744
     },
     {
       "sample_id": "TUBE_01",
-      "run_id": "live_17e97682",
+      "run_id": "live_26cf9494",
       "container_type": "test_tube",
       "reagent": "Target_Mix_1",
       "initial_volume_ul": 0.0,
@@ -40,11 +40,11 @@
       "contaminated": 0,
       "process_completed": 0,
       "experimental_validity": 1,
-      "updated_at": 1796385777.8350482
+      "updated_at": 1796538644.2393744
     },
     {
       "sample_id": "VIAL_01",
-      "run_id": "live_17e97682",
+      "run_id": "live_26cf9494",
       "container_type": "vial",
       "reagent": "Reagent_A_HCl_0.1M",
       "initial_volume_ul": 500.0,
@@ -54,11 +54,11 @@
       "contaminated": 0,
       "process_completed": 1,
       "experimental_validity": 1,
-      "updated_at": 1796385806.8385205
+      "updated_at": 1796538718.1972601
     },
     {
       "sample_id": "VIAL_02",
-      "run_id": "live_17e97682",
+      "run_id": "live_26cf9494",
       "container_type": "vial",
       "reagent": "Reagent_B_NaOH_0.1M",
       "initial_volume_ul": 500.0,
@@ -68,11 +68,11 @@
       "contaminated": 0,
       "process_completed": 0,
       "experimental_validity": 1,
-      "updated_at": 1796385777.8350482
+      "updated_at": 1796538644.2393744
     },
     {
       "sample_id": "VIAL_03",
-      "run_id": "live_17e97682",
+      "run_id": "live_26cf9494",
       "container_type": "vial",
       "reagent": "Indicator_Phenolphthalein",
       "initial_volume_ul": 350.0,
@@ -82,15 +82,15 @@
       "contaminated": 0,
       "process_completed": 0,
       "experimental_validity": 1,
-      "updated_at": 1796385777.8350482
+      "updated_at": 1796538644.2393744
     }
   ],
   "audit_trail": [
     {
-      "event_id": "bbf1eaf0-8978-40d0-b2dc-7b5923fdb658",
-      "run_id": "live_17e97682",
+      "event_id": "15c32589-7e96-45b1-8015-d13a82455387",
+      "run_id": "live_26cf9494",
       "sample_id": "VIAL_01",
-      "timestamp": 1796385777.8497844,
+      "timestamp": 1796538644.254702,
       "event_type": "SAMPLE_REGISTERED",
       "actor": "IntegrityLedger",
       "previous_state": null,
@@ -101,10 +101,10 @@
       }
     },
     {
-      "event_id": "63f1b2c6-cb27-4832-90a1-7d146207a94c",
-      "run_id": "live_17e97682",
+      "event_id": "0ea0cfec-ffc1-4ca5-b465-15cc8e78b964",
+      "run_id": "live_26cf9494",
       "sample_id": "VIAL_01",
-      "timestamp": 1796385777.878434,
+      "timestamp": 1796538644.2884223,
       "event_type": "TRANSFER_STARTED",
       "actor": "SimPlugin",
       "previous_state": "VALID",
@@ -115,10 +115,10 @@
       }
     },
     {
-      "event_id": "685719ec-c8d6-4d75-bfe8-3ea2f6e7ef39",
-      "run_id": "live_17e97682",
+      "event_id": "02f9b9bc-b694-4300-8ab8-85b898ce0fc1",
+      "run_id": "live_26cf9494",
       "sample_id": "VIAL_01",
-      "timestamp": 1796385806.8009644,
+      "timestamp": 1796538718.1615343,
       "event_type": "PICK_AND_PLACE",
       "actor": "RobotController",
       "previous_state": "VALID",
@@ -127,14 +127,14 @@
         "grasp_verified": true,
         "transfer_verified": true,
         "release_verified": true,
-        "peak_force_n": 5.518
+        "peak_force_n": 10.174
       }
     },
     {
-      "event_id": "63d113ed-17dd-4506-a3f3-ed260abd1192",
-      "run_id": "live_17e97682",
+      "event_id": "96fd4160-f42b-49f9-a37d-24016f10f238",
+      "run_id": "live_26cf9494",
       "sample_id": "VIAL_01",
-      "timestamp": 1796385806.849776,
+      "timestamp": 1796538718.2126415,
       "event_type": "INDEPENDENT_VERIFICATION",
       "actor": "IndependentVerifier",
       "previous_state": "VALID",
@@ -142,9 +142,9 @@
       "details": {
         "experiment_valid": true,
         "final_pos": [
-          0.04681597240429914,
-          0.30985665143122637,
-          0.7897634858620354
+          0.04045534926828812,
+          0.3594978560793975,
+          0.8099873784960462
         ]
       }
     }

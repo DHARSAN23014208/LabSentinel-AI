@@ -1,42 +1,68 @@
-"""FastAPI + WebSocket server for LabSentinel AI dashboard, live digital twin, and experiments."""
+"""FastAPI + WebSocket server for LabSentinel AI Laboratory Operations Platform."""
 
 from __future__ import annotations
 
 import base64
 from dataclasses import asdict
 import json
+import os
 from pathlib import Path
 import tempfile
+import time
 from typing import Any, Dict, List, Optional, Set
 import cv2
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 import mujoco
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from labsentinel.benchmark.evaluator import run_tracesafe_benchmark
-from labsentinel.config import ARTIFACTS_DIR, CONTAINER_SPECS, DB_PATH, STATIONS
+from labsentinel.config import ARTIFACTS_DIR, CONTAINER_SPECS, DB_PATH, SAFETY_LIMITS, STATIONS
 from labsentinel.faults.catalog import FAULT_CATALOG, Severity
+from labsentinel.integrity.ledger import SampleState
+from labsentinel.integrity.platform_store import PlatformStore
+from labsentinel.node.bridge import read_local_studio_state
 from labsentinel.orchestrator import LabSentinelOrchestrator
+from labsentinel.safety.supervisor import SafetySupervisor
+from labsentinel.security.auth import (
+    RateLimiter,
+    SESSION_TTL_SECONDS,
+    create_signed_token,
+    extract_bearer_token,
+    has_permission,
+    verify_node_token,
+    verify_password,
+    verify_signed_token,
+)
 from labsentinel.sim.lab_scene import CAMERA_PRESETS, compile_lab_model
 from labsentinel.sim.ppo_env import train_ppo_recovery
+from labsentinel.sim.robot_control import RobotController
 
-app = FastAPI(title="LabSentinel AI API", version="0.2.0")
+_CORS_ORIGINS = [
+    o.strip()
+    for o in os.environ.get("LABSENTINEL_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
+    if o.strip()
+]
+
+app = FastAPI(title="LabSentinel AI Platform API", version="0.3.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_CORS_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Node-Token"],
 )
 
+_store = PlatformStore(db_path=DB_PATH)
 _orchestrator = LabSentinelOrchestrator(db_path=DB_PATH, enable_renderer=True)
+_rate_limiter = RateLimiter(max_requests=240, window_seconds=60.0)
+_backend_supervisor = SafetySupervisor()
 _latest_episode: Optional[Dict[str, Any]] = None
 _episode_history: List[Dict[str, Any]] = []
 _ws_clients: Set[WebSocket] = set()
 
-# Reusable offscreen renderer for live digital-twin camera feeds
 _twin_model, _twin_data = compile_lab_model(seed=42, position_jitter_m=0.005)
+_twin_controller = RobotController(_twin_model, _twin_data)
 _twin_renderer: Optional[mujoco.Renderer] = None
 try:
     _twin_renderer = mujoco.Renderer(_twin_model, height=420, width=640)
@@ -44,18 +70,46 @@ except Exception:
     _twin_renderer = None
 
 
+# ── Request Schemas ──────────────────────────────────────────────────────────
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=2, max_length=64)
+    password: str = Field(min_length=4, max_length=128)
+
+
 class RunEpisodeRequest(BaseModel):
     fault_code: Optional[str] = None
     severity: str = "MEDIUM"
-    trigger_step: int = 2
+    trigger_step: int = Field(default=2, ge=0, le=20)
     seed: int = 42
-    position_jitter_m: float = 0.005
+    position_jitter_m: float = Field(default=0.005, ge=0.0, le=0.03)
     compound_secondary_code: Optional[str] = None
 
 
+class CreateExperimentRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+    description: str = Field(default="", max_length=500)
+    workflow: str = Field(default="VIAL_TRANSFER_DISPENSE_MIX")
+    sample_ids: List[str] = Field(default_factory=lambda: ["VIAL_01", "TUBE_01"])
+    fault_code: Optional[str] = None
+    severity: Optional[str] = "MEDIUM"
+    seed: int = 42
+
+
+class RegisterSampleRequest(BaseModel):
+    run_id: str = Field(min_length=2, max_length=64)
+    sample_id: str = Field(min_length=2, max_length=64)
+    station: str = "storage"
+    reagent: str = "Custom_Reagent"
+    volume_ul: float = Field(default=250.0, ge=0.0, le=5000.0)
+
+
+class QuarantineRequest(BaseModel):
+    reason: str = Field(default="Operator quarantine", min_length=2, max_length=240)
+
+
 class BenchmarkRequest(BaseModel):
-    trajectories_per_fault_severity: int = 50
-    nominal_count: int = 540
+    trajectories_per_fault_severity: int = Field(default=50, ge=2, le=100)
+    nominal_count: int = Field(default=540, ge=10, le=1000)
     log_mlflow: bool = True
 
 
@@ -64,19 +118,56 @@ class LiveTransferRequest(BaseModel):
     dest_station: str = "dispensing"
 
 
-def _read_studio_snapshot() -> Optional[Dict[str, Any]]:
-    td = Path(tempfile.gettempdir())
-    for session_name in ("mujoco_studio_session_admin.json", "mujoco_studio_session_default.json"):
-        sp = td / session_name
-        if sp.exists():
-            try:
-                sess = json.loads(sp.read_text(encoding="utf-8"))
-                snap_path = Path(sess.get("snapshot_file", ""))
-                if snap_path.exists():
-                    return json.loads(snap_path.read_text(encoding="utf-8"))
-            except Exception:
-                pass
-    return None
+class ManualJointRequest(BaseModel):
+    manual_enabled: bool = True
+    arm: List[float] = Field(min_length=5, max_length=5)
+    gripper: List[float] = Field(min_length=2, max_length=2)
+
+
+class NodeHeartbeatRequest(BaseModel):
+    node_id: str = Field(min_length=2, max_length=80)
+    name: str = Field(min_length=2, max_length=120)
+    status: str = "ONLINE"
+    capabilities: Dict[str, Any] = Field(default_factory=dict)
+    telemetry: Optional[Dict[str, Any]] = None
+
+
+class CreateUserRequest(BaseModel):
+    username: str = Field(min_length=2, max_length=64)
+    full_name: str = Field(min_length=2, max_length=120)
+    role: str
+    password: str = Field(min_length=6, max_length=128)
+
+
+class UpdateUserRequest(BaseModel):
+    role: str
+    active: Optional[bool] = None
+
+
+# ── Auth & RBAC Dependencies ─────────────────────────────────────────────────
+def _get_current_user(request: Request) -> Dict[str, Any]:
+    client_ip = request.client.host if request.client else "unknown"
+    _rate_limiter.check(client_ip)
+    token = extract_bearer_token(request)
+    if not token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
+    payload = verify_signed_token(token)
+    if not payload or not _store.is_session_valid(str(payload.get("sid", ""))):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired session")
+    user = _store.get_user_by_id(str(payload.get("sub", "")))
+    if not user or not user.get("active"):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User inactive")
+    user["sid"] = payload.get("sid")
+    return user
+
+
+def require_perm(permission: str):
+    def _dep(user: Dict[str, Any] = Depends(_get_current_user)) -> Dict[str, Any]:
+        if not has_permission(user["role"], permission):
+            _store.log_audit(user["username"], user["role"], "SECURITY", f"DENIED_{permission}", outcome="DENIED")
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"Role '{user['role']}' lacks '{permission}' permission")
+        return user
+    return _dep
 
 
 def _sync_twin_data_from_snapshot(snap: Optional[Dict[str, Any]]) -> None:
@@ -102,13 +193,45 @@ async def _broadcast(payload: Dict[str, Any]) -> None:
         _ws_clients.discard(ws)
 
 
+# ── Public & Auth Endpoints ──────────────────────────────────────────────────
 @app.get("/api/health")
 def health() -> Dict[str, Any]:
-    return {"status": "ok", "service": "LabSentinel AI", "faults_supported": len(FAULT_CATALOG)}
+    return {"status": "ok", "service": "LabSentinel AI", "version": "0.3.0", "faults_supported": len(FAULT_CATALOG)}
 
 
+@app.post("/api/auth/login")
+def login(req: LoginRequest, request: Request) -> Dict[str, Any]:
+    client_ip = request.client.host if request.client else "unknown"
+    _rate_limiter.check(f"login:{client_ip}")
+    u = _store.get_user_by_username(req.username)
+    if not u or not u["active"] or not verify_password(req.password, u["password_hash"]):
+        _store.log_audit(req.username, "UNKNOWN", "AUTH", "LOGIN_FAILED", outcome="DENIED")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+    sess = _store.create_session(u["user_id"], SESSION_TTL_SECONDS)
+    token = create_signed_token({"sub": u["user_id"], "username": u["username"], "role": u["role"], "sid": sess["session_id"], "exp": sess["expires_at"]})
+    _store.log_audit(u["username"], u["role"], "AUTH", "LOGIN_SUCCESS", target=sess["session_id"])
+    return {
+        "token": token,
+        "expires_at": sess["expires_at"],
+        "user": {"user_id": u["user_id"], "username": u["username"], "full_name": u["full_name"], "role": u["role"]},
+    }
+
+
+@app.post("/api/auth/logout")
+def logout(user: Dict[str, Any] = Depends(_get_current_user)) -> Dict[str, Any]:
+    _store.revoke_session(str(user["sid"]))
+    _store.log_audit(user["username"], user["role"], "AUTH", "LOGOUT", target=str(user["sid"]))
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def auth_me(user: Dict[str, Any] = Depends(_get_current_user)) -> Dict[str, Any]:
+    return user
+
+
+# ── Core Operations & Digital Twin Endpoints ─────────────────────────────────
 @app.get("/api/fault-catalog")
-def get_fault_catalog() -> List[Dict[str, Any]]:
+def get_fault_catalog(_: Dict[str, Any] = Depends(require_perm("read"))) -> List[Dict[str, Any]]:
     return [
         {
             "code": f.code,
@@ -124,11 +247,21 @@ def get_fault_catalog() -> List[Dict[str, Any]]:
 
 
 @app.get("/api/state")
-def get_state() -> Dict[str, Any]:
+def get_state(_: Dict[str, Any] = Depends(require_perm("read"))) -> Dict[str, Any]:
     bench_file = ARTIFACTS_DIR / "benchmark_results.json"
     bench = json.loads(bench_file.read_text(encoding="utf-8")) if bench_file.exists() else None
+    exps = _store.list_experiments()
+    nodes = _store.list_nodes()
     return {
         "stations": STATIONS,
+        "safety_limits": {
+            "max_joint_vel_rad_s": SAFETY_LIMITS.max_joint_vel_rad_s,
+            "max_contact_force_n": SAFETY_LIMITS.max_contact_force_n,
+            "max_ee_workspace_radius_m": SAFETY_LIMITS.max_ee_workspace_radius_m,
+            "min_ee_z_m": SAFETY_LIMITS.min_ee_z_m,
+            "max_retries_per_step": SAFETY_LIMITS.max_retries_per_step,
+            "abstention_confidence_threshold": SAFETY_LIMITS.abstention_confidence_threshold,
+        },
         "latest_episode": _latest_episode,
         "episode_history_count": len(_episode_history),
         "recent_episodes": [
@@ -142,14 +275,17 @@ def get_state() -> Dict[str, Any]:
             }
             for e in _episode_history[-15:]
         ],
+        "experiments_count": len(exps),
+        "nodes": nodes,
         "benchmark": bench,
     }
 
 
 @app.get("/api/live-twin")
-def get_live_twin() -> Dict[str, Any]:
-    """Return real-time synchronized MuJoCo Studio state, object poses, and transfer status."""
-    snap = _read_studio_snapshot()
+def get_live_twin(_: Dict[str, Any] = Depends(require_perm("read"))) -> Dict[str, Any]:
+    snap = read_local_studio_state()
+    if snap is not None:
+        _store.upsert_node("local-mujoco-workstation", "Local MuJoCo Studio Node", "ONLINE", {"mujoco": True, "joints": 7}, {"sim_time": snap.get("sim_time", 0.0), "ncon": snap.get("ncon", 0)})
     live_res_path = ARTIFACTS_DIR / "live_transfer_result.json"
     live_res = json.loads(live_res_path.read_text(encoding="utf-8")) if live_res_path.exists() else None
     objects: Dict[str, Any] = {}
@@ -165,24 +301,32 @@ def get_live_twin() -> Dict[str, Any]:
                     "pos": snap["qpos"][fj][:3],
                     "quat": snap["qpos"][fj][3:7],
                 }
+    nodes = _store.list_nodes()
+    node_status = "ONLINE" if snap is not None else (nodes[0]["status"] if nodes else "OFFLINE")
     return {
         "studio_connected": snap is not None,
+        "node_status": node_status,
         "studio_viewer_url": "http://localhost:8080/",
-        "sim_time": snap.get("sim_time", 0.0) if snap else 0.0,
+        "sim_time": snap.get("sim_time", 0.0) if snap else None,
         "joints": {k: snap["qpos"][k][0] for k in ("j1_pan", "j2_lift", "j3_elbow", "j4_wrist_pitch", "j5_wrist_roll", "j_finger_left", "j_finger_right") if snap and k in snap.get("qpos", {})},
-        "ncon": snap.get("ncon", 0) if snap else 0,
+        "ncon": snap.get("ncon", 0) if snap else None,
         "objects": objects,
         "stations": STATIONS,
         "camera_presets": CAMERA_PRESETS,
+        "safety_limits": {
+            "max_contact_force_n": SAFETY_LIMITS.max_contact_force_n,
+            "max_ee_workspace_radius_m": SAFETY_LIMITS.max_ee_workspace_radius_m,
+            "abstention_confidence_threshold": SAFETY_LIMITS.abstention_confidence_threshold,
+            "max_retries_per_step": SAFETY_LIMITS.max_retries_per_step,
+        },
         "last_transfer": live_res,
     }
 
 
 @app.get("/api/camera-feed/{preset_key}")
-def get_camera_feed(preset_key: str) -> Dict[str, Any]:
-    """Render an authentic MuJoCo PBR camera frame synced to the live Studio qpos."""
+def get_camera_feed(preset_key: str, _: Dict[str, Any] = Depends(require_perm("read"))) -> Dict[str, Any]:
     cam_name = CAMERA_PRESETS.get(preset_key, preset_key)
-    snap = _read_studio_snapshot()
+    snap = read_local_studio_state()
     _sync_twin_data_from_snapshot(snap)
     if _twin_renderer is None:
         return {"ok": False, "camera": cam_name, "image_b64": None}
@@ -194,26 +338,72 @@ def get_camera_feed(preset_key: str) -> Dict[str, Any]:
     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
     b64 = base64.b64encode(buf.tobytes()).decode("ascii") if ok else None
-    return {"ok": bool(ok), "camera": cam_name, "sim_time": snap.get("sim_time", 0.0) if snap else 0.0, "image_b64": b64}
+    return {"ok": bool(ok), "camera": cam_name, "sim_time": snap.get("sim_time", 0.0) if snap else None, "image_b64": b64}
 
 
 @app.post("/api/live-twin/transfer")
-def trigger_live_transfer(req: LiveTransferRequest) -> Dict[str, Any]:
+def trigger_live_transfer(req: LiveTransferRequest, user: Dict[str, Any] = Depends(require_perm("robot_control"))) -> Dict[str, Any]:
+    if req.dest_station not in STATIONS:
+        raise HTTPException(status_code=400, detail=f"Unknown destination station: {req.dest_station}")
+    if read_local_studio_state() is None:
+        raise HTTPException(status_code=503, detail="Simulation node OFFLINE")
     cmd_file = Path(tempfile.gettempdir()) / "labsentinel_studio_cmd.json"
     cmd_file.write_text(json.dumps({"action": "start_transfer", "source_id": req.source_id, "dest_station": req.dest_station}), encoding="utf-8")
+    _store.log_audit(user["username"], user["role"], "ROBOT", "LIVE_TRANSFER_QUEUED", target=req.source_id, details={"dest_station": req.dest_station})
     return {"ok": True, "queued": "start_transfer", "source_id": req.source_id, "dest_station": req.dest_station}
 
 
 @app.post("/api/live-twin/reset")
-def trigger_live_reset() -> Dict[str, Any]:
+def trigger_live_reset(user: Dict[str, Any] = Depends(require_perm("robot_control"))) -> Dict[str, Any]:
+    if read_local_studio_state() is None:
+        raise HTTPException(status_code=503, detail="Simulation node OFFLINE")
     cmd_file = Path(tempfile.gettempdir()) / "labsentinel_studio_cmd.json"
     cmd_file.write_text(json.dumps({"action": "reset"}), encoding="utf-8")
+    _store.log_audit(user["username"], user["role"], "ROBOT", "LIVE_LAB_RESET")
     return {"ok": True, "queued": "reset"}
 
 
+@app.post("/api/robot/manual")
+def send_manual_joint(req: ManualJointRequest, user: Dict[str, Any] = Depends(require_perm("robot_control"))) -> Dict[str, Any]:
+    if read_local_studio_state() is None:
+        raise HTTPException(status_code=503, detail="Simulation node OFFLINE")
+    if req.manual_enabled:
+        cand_ee = _twin_controller.forward_kinematics(req.arm)  # type: ignore[arg-type]
+        if not _backend_supervisor.validate_motion_target(cand_ee.tolist()):
+            _store.log_audit(user["username"], user["role"], "SAFETY", "MANUAL_TARGET_REJECTED", outcome="REJECTED", details={"ee": cand_ee.tolist()})
+            raise HTTPException(status_code=400, detail=f"Rejected by SafetySupervisor: EE {cand_ee.round(3).tolist()} violates bounds")
+    cmd_file = Path(tempfile.gettempdir()) / "labsentinel_studio_cmd.json"
+    cmd_file.write_text(json.dumps({"action": "manual_joint", "manual_enabled": req.manual_enabled, "arm": req.arm, "gripper": req.gripper}), encoding="utf-8")
+    _store.log_audit(user["username"], user["role"], "ROBOT", "MANUAL_JOINT_CMD", details={"manual_enabled": req.manual_enabled})
+    return {"ok": True, "manual_enabled": req.manual_enabled}
+
+
+@app.post("/api/robot/estop")
+def trigger_estop(user: Dict[str, Any] = Depends(require_perm("robot_control"))) -> Dict[str, Any]:
+    _backend_supervisor.emergency_stop_active = True
+    cmd_file = Path(tempfile.gettempdir()) / "labsentinel_studio_cmd.json"
+    cmd_file.write_text(json.dumps({"action": "e_stop"}), encoding="utf-8")
+    _store.log_audit(user["username"], user["role"], "SAFETY", "EMERGENCY_STOP", outcome="TRIGGERED")
+    return {"ok": True, "emergency_stop_active": True}
+
+
+@app.post("/api/robot/reset-safe")
+def trigger_reset_safe(user: Dict[str, Any] = Depends(require_perm("robot_control"))) -> Dict[str, Any]:
+    _backend_supervisor.reset()
+    cmd_file = Path(tempfile.gettempdir()) / "labsentinel_studio_cmd.json"
+    cmd_file.write_text(json.dumps({"action": "reset_safe"}), encoding="utf-8")
+    _store.log_audit(user["username"], user["role"], "SAFETY", "RESET_SAFE_POSE")
+    return {"ok": True, "emergency_stop_active": False}
+
+
+# ── Experiments, Episodes & Samples ──────────────────────────────────────────
 @app.post("/api/episode/run")
-async def run_episode(req: RunEpisodeRequest) -> Dict[str, Any]:
+async def run_episode(req: RunEpisodeRequest, user: Dict[str, Any] = Depends(require_perm("experiment_run"))) -> Dict[str, Any]:
     global _latest_episode
+    if req.fault_code and not has_permission(user["role"], "fault_inject"):
+        raise HTTPException(status_code=403, detail="Role lacks fault_inject permission")
+    if req.fault_code and req.fault_code not in FAULT_CATALOG:
+        raise HTTPException(status_code=400, detail=f"Unknown fault code: {req.fault_code}")
     sev = Severity(req.severity)
     res = _orchestrator.run_episode(
         fault_code=req.fault_code,
@@ -226,39 +416,169 @@ async def run_episode(req: RunEpisodeRequest) -> Dict[str, Any]:
     payload = asdict(res)
     _latest_episode = payload
     _episode_history.append(payload)
+    _store.log_audit(user["username"], user["role"], "EXPERIMENT", "EPISODE_RUN", target=payload["run_id"], details={"fault_code": req.fault_code, "verified": payload["verification_result"]["verified"]})
     await _broadcast({"type": "episode_completed", "episode": payload})
     return payload
 
 
+@app.get("/api/experiments")
+def list_experiments(_: Dict[str, Any] = Depends(require_perm("read"))) -> List[Dict[str, Any]]:
+    return _store.list_experiments()
+
+
+@app.post("/api/experiments")
+def create_experiment(req: CreateExperimentRequest, user: Dict[str, Any] = Depends(require_perm("experiment_run"))) -> Dict[str, Any]:
+    exp = _store.create_experiment(req.name, req.description, req.workflow, req.sample_ids, req.fault_code, req.severity, req.seed, user["username"])
+    _store.log_audit(user["username"], user["role"], "EXPERIMENT", "EXPERIMENT_CREATED", target=exp["exp_id"], details={"name": req.name})
+    return exp
+
+
+@app.post("/api/experiments/{exp_id}/run")
+async def run_saved_experiment(exp_id: str, user: Dict[str, Any] = Depends(require_perm("experiment_run"))) -> Dict[str, Any]:
+    exp = _store.get_experiment(exp_id)
+    if not exp:
+        raise HTTPException(status_code=404, detail="Experiment not found")
+    if exp["fault_code"] and not has_permission(user["role"], "fault_inject"):
+        raise HTTPException(status_code=403, detail="Role lacks fault_inject permission")
+    sev = Severity(exp["severity"] or "MEDIUM")
+    res = _orchestrator.run_episode(fault_code=exp["fault_code"], severity=sev, seed=exp["seed"])
+    payload = asdict(res)
+    _store.update_experiment_run(exp_id, "COMPLETED" if payload["verification_result"]["experiment_valid"] else "FAULT_FLAGGED", payload["run_id"], payload["verification_result"])
+    _store.log_audit(user["username"], user["role"], "EXPERIMENT", "EXPERIMENT_EXECUTED", target=exp_id, details={"run_id": payload["run_id"]})
+    await _broadcast({"type": "experiment_completed", "exp_id": exp_id, "episode": payload})
+    return payload
+
+
+@app.get("/api/samples")
+def list_recent_samples(_: Dict[str, Any] = Depends(require_perm("read"))) -> List[Dict[str, Any]]:
+    with _orchestrator.ledger._connect() as conn:
+        rows = conn.execute("SELECT * FROM samples ORDER BY updated_at DESC LIMIT 100").fetchall()
+        return [dict(r) for r in rows]
+
+
+@app.post("/api/samples/{run_id}/{sample_id}/quarantine")
+def quarantine_sample(run_id: str, sample_id: str, req: QuarantineRequest, user: Dict[str, Any] = Depends(require_perm("sample_write"))) -> Dict[str, Any]:
+    try:
+        eid = _orchestrator.ledger.record_operation(run_id, sample_id, "MANUAL_QUARANTINE", user["username"], new_location="quarantine", new_state=SampleState.QUARANTINED, contaminated=True, details={"reason": req.reason})
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Sample/run not found")
+    _store.log_audit(user["username"], user["role"], "SAMPLE", "SAMPLE_QUARANTINED", target=f"{run_id}:{sample_id}", details={"reason": req.reason})
+    return {"ok": True, "event_id": eid}
+
+
+@app.get("/api/samples/{run_id}")
+def get_samples(run_id: str, _: Dict[str, Any] = Depends(require_perm("read"))) -> List[Dict[str, Any]]:
+    return _orchestrator.ledger.get_samples(run_id)
+
+
+# ── Benchmark, PPO, Audit, Nodes, Admin ──────────────────────────────────────
 @app.post("/api/benchmark/run")
-async def run_benchmark(req: BenchmarkRequest) -> Dict[str, Any]:
+async def run_benchmark(req: BenchmarkRequest, user: Dict[str, Any] = Depends(require_perm("benchmark_run"))) -> Dict[str, Any]:
     report = run_tracesafe_benchmark(
         trajectories_per_fault_severity=req.trajectories_per_fault_severity,
         nominal_count=req.nominal_count,
         log_mlflow=req.log_mlflow,
     )
+    _store.log_audit(user["username"], user["role"], "BENCHMARK", "BENCHMARK_RUN", details={"trajectories": report["dataset_summary"]["total_trajectories"]})
     await _broadcast({"type": "benchmark_completed", "benchmark": report})
     return report
 
 
 @app.post("/api/ppo/train")
-def run_ppo(episodes: int = 20, seed: int = 42) -> Dict[str, Any]:
+def run_ppo(episodes: int = 20, seed: int = 42, user: Dict[str, Any] = Depends(require_perm("benchmark_run"))) -> Dict[str, Any]:
     out = train_ppo_recovery(total_episodes=episodes, seed=seed)
+    _store.log_audit(user["username"], user["role"], "ML", "PPO_TRAIN", details={"episodes": episodes, "mean_reward": out["mean_reward"]})
     return {"episodes": out["episodes"], "mean_reward": out["mean_reward"], "final_reward": out["final_reward"]}
 
 
-@app.get("/api/samples/{run_id}")
-def get_samples(run_id: str) -> List[Dict[str, Any]]:
-    return _orchestrator.ledger.get_samples(run_id)
+@app.get("/api/audit")
+def query_system_audit(category: Optional[str] = None, search: Optional[str] = None, limit: int = 200, _: Dict[str, Any] = Depends(require_perm("read"))) -> List[Dict[str, Any]]:
+    return _store.query_audit(category=category, search=search, limit=limit)
+
+
+@app.get("/api/audit/export")
+def export_system_audit(category: Optional[str] = None, search: Optional[str] = None, user: Dict[str, Any] = Depends(require_perm("export"))) -> Response:
+    csv_text = _store.export_audit_csv(category=category, search=search)
+    _store.log_audit(user["username"], user["role"], "AUDIT", "EXPORT_CSV")
+    return Response(content=csv_text, media_type="text/csv", headers={"Content-Disposition": "attachment; filename=labsentinel_audit.csv"})
 
 
 @app.get("/api/audit/{run_id}")
-def get_audit(run_id: str, sample_id: Optional[str] = None) -> List[Dict[str, Any]]:
+def get_audit(run_id: str, sample_id: Optional[str] = None, _: Dict[str, Any] = Depends(require_perm("read"))) -> List[Dict[str, Any]]:
     return _orchestrator.ledger.get_audit_trail(run_id, sample_id=sample_id)
 
 
+@app.post("/api/nodes/heartbeat")
+def node_heartbeat(req: NodeHeartbeatRequest, request: Request) -> Dict[str, Any]:
+    ntoken = request.headers.get("X-Node-Token")
+    if not verify_node_token(ntoken):
+        _store.log_audit(req.node_id, "NODE", "SECURITY", "NODE_AUTH_FAILED", outcome="DENIED")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid node token")
+    _store.upsert_node(req.node_id, req.name, req.status, req.capabilities, req.telemetry)
+    return {"ok": True, "node_id": req.node_id, "status": req.status}
+
+
+@app.get("/api/nodes")
+def list_nodes(_: Dict[str, Any] = Depends(require_perm("read"))) -> List[Dict[str, Any]]:
+    return _store.list_nodes()
+
+
+@app.get("/api/admin/users")
+def admin_list_users(_: Dict[str, Any] = Depends(require_perm("admin"))) -> List[Dict[str, Any]]:
+    return _store.list_users()
+
+
+@app.post("/api/admin/users")
+def admin_create_user(req: CreateUserRequest, user: Dict[str, Any] = Depends(require_perm("admin"))) -> Dict[str, Any]:
+    created = _store.create_user(req.username, req.full_name, req.role, req.password)
+    _store.log_audit(user["username"], user["role"], "ADMIN", "USER_CREATED", target=req.username, details={"role": req.role})
+    return created
+
+
+@app.patch("/api/admin/users/{user_id}")
+def admin_update_user(user_id: str, req: UpdateUserRequest, user: Dict[str, Any] = Depends(require_perm("admin"))) -> Dict[str, Any]:
+    ok = _store.update_user_role(user_id, req.role, req.active)
+    if not ok:
+        raise HTTPException(status_code=404, detail="User not found")
+    _store.log_audit(user["username"], user["role"], "ADMIN", "USER_UPDATED", target=user_id, details={"role": req.role, "active": req.active})
+    return {"ok": True}
+
+
+@app.get("/api/admin/sessions")
+def admin_list_sessions(_: Dict[str, Any] = Depends(require_perm("admin"))) -> List[Dict[str, Any]]:
+    return _store.list_sessions()
+
+
+@app.post("/api/admin/sessions/{session_id}/revoke")
+def admin_revoke_session(session_id: str, user: Dict[str, Any] = Depends(require_perm("admin"))) -> Dict[str, Any]:
+    _store.revoke_session(session_id)
+    _store.log_audit(user["username"], user["role"], "ADMIN", "SESSION_REVOKED", target=session_id)
+    return {"ok": True}
+
+
+@app.get("/api/admin/config")
+def admin_config(_: Dict[str, Any] = Depends(require_perm("admin"))) -> Dict[str, Any]:
+    return {
+        "cors_origins": _CORS_ORIGINS,
+        "session_ttl_seconds": SESSION_TTL_SECONDS,
+        "safety_limits": {
+            "max_joint_vel_rad_s": SAFETY_LIMITS.max_joint_vel_rad_s,
+            "max_contact_force_n": SAFETY_LIMITS.max_contact_force_n,
+            "max_ee_workspace_radius_m": SAFETY_LIMITS.max_ee_workspace_radius_m,
+            "min_ee_z_m": SAFETY_LIMITS.min_ee_z_m,
+            "max_retries_per_step": SAFETY_LIMITS.max_retries_per_step,
+            "abstention_confidence_threshold": SAFETY_LIMITS.abstention_confidence_threshold,
+        },
+        "faults_catalog_count": len(FAULT_CATALOG),
+    }
+
+
 @app.websocket("/ws/live")
-async def websocket_live(ws: WebSocket) -> None:
+async def websocket_live(ws: WebSocket, token: Optional[str] = Query(default=None)) -> None:
+    payload = verify_signed_token(token) if token else None
+    if not payload or not _store.is_session_valid(str(payload.get("sid", ""))):
+        await ws.close(code=1008)
+        return
     await ws.accept()
     _ws_clients.add(ws)
     try:
