@@ -13,11 +13,13 @@ from typing import Any, Dict, List, Optional, Set
 import cv2
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 import mujoco
 from pydantic import BaseModel, Field
 
 from labsentinel.benchmark.evaluator import run_tracesafe_benchmark
-from labsentinel.config import ARTIFACTS_DIR, CONTAINER_SPECS, DB_PATH, SAFETY_LIMITS, STATIONS
+from labsentinel.config import ARTIFACTS_DIR, CONTAINER_SPECS, DB_PATH, PROJECT_ROOT, SAFETY_LIMITS, STATIONS
 from labsentinel.faults.catalog import FAULT_CATALOG, Severity
 from labsentinel.integrity.ledger import SampleState
 from labsentinel.integrity.platform_store import PlatformStore
@@ -586,3 +588,19 @@ async def websocket_live(ws: WebSocket, token: Optional[str] = Query(default=Non
             await ws.receive_text()
     except WebSocketDisconnect:
         _ws_clients.discard(ws)
+
+
+# ── Unified Frontend Serving (Single-URL Render Deployment) ──────────────────
+_DASHBOARD_DIST = PROJECT_ROOT / "dashboard" / "dist"
+if (_DASHBOARD_DIST / "assets").exists():
+    app.mount("/assets", StaticFiles(directory=str(_DASHBOARD_DIST / "assets")), name="dashboard-assets")
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+def serve_spa(full_path: str) -> Response:
+    if full_path.startswith("api/") or full_path.startswith("ws/"):
+        raise HTTPException(status_code=404, detail="Not Found")
+    index_file = _DASHBOARD_DIST / "index.html"
+    if index_file.exists():
+        return FileResponse(str(index_file))
+    raise HTTPException(status_code=404, detail="Dashboard dist not built")
