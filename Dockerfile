@@ -15,7 +15,8 @@ FROM python:3.11-slim AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    PYTHONPATH=/app
+    PYTHONPATH=/app \
+    MLFLOW_DISABLE_AGENT_HINT=1
 
 WORKDIR /app
 
@@ -38,6 +39,6 @@ COPY --from=frontend-builder /app/dashboard/dist ./dashboard/dist
 
 RUN mkdir -p /app/data /app/artifacts
 
-EXPOSE 8000
+EXPOSE 10000
 
-CMD ["sh", "-c", "uvicorn labsentinel.api.server:app --host 0.0.0.0 --port ${PORT:-8000}"]
+CMD ["sh", "-c", "exec uvicorn labsentinel.api.server:app --host 0.0.0.0 --port ${PORT:-10000}"]
