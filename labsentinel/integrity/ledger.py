@@ -1,4 +1,4 @@
-"""Append-only SQLite Experimental Integrity Ledger.
+"""Append-only Experimental Integrity Ledger (SQLAlchemy 2.x: PostgreSQL + SQLite).
 
 Tracks sample identity, volume, location, handling/operation history,
 contamination, process completion, and experimental validity.
@@ -11,12 +11,22 @@ from dataclasses import dataclass
 from enum import Enum
 import json
 from pathlib import Path
-import sqlite3
 import time
 from typing import Any, Dict, List, Optional
 import uuid
 
+from sqlalchemy import and_, select, update
+from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.engine import Connection, Engine
+
 from labsentinel.config import CONTAINER_SPECS, DB_PATH
+from labsentinel.integrity.database import (
+    audit_events_table,
+    create_db_engine,
+    ensure_schema,
+    resolve_database_url,
+    samples_table,
+)
 
 
 class SampleState(str, Enum):
@@ -43,74 +53,53 @@ class SampleRecord:
 
 
 class IntegrityLedger:
-    """Append-only SQLite audit log and sample provenance state machine."""
+    """Append-only audit log and sample provenance state machine."""
 
-    def __init__(self, db_path: Path | str = DB_PATH) -> None:
+    def __init__(
+        self,
+        db_path: Path | str = DB_PATH,
+        database_url: Optional[str] = None,
+        engine: Optional[Engine] = None,
+    ) -> None:
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_schema()
+        if engine is not None:
+            self.engine = engine
+            self.database_url = str(engine.url)
+        else:
+            self.database_url = resolve_database_url(database_url=database_url, db_path=db_path)
+            self.engine = create_db_engine(self.database_url)
+        ensure_schema(self.engine)
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        return conn
-
-    def _init_schema(self) -> None:
-        with self._connect() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS samples (
-                    sample_id TEXT NOT NULL,
-                    run_id TEXT NOT NULL,
-                    container_type TEXT NOT NULL,
-                    reagent TEXT NOT NULL,
-                    initial_volume_ul REAL NOT NULL,
-                    current_volume_ul REAL NOT NULL,
-                    location TEXT NOT NULL,
-                    state TEXT NOT NULL,
-                    contaminated INTEGER NOT NULL DEFAULT 0,
-                    process_completed INTEGER NOT NULL DEFAULT 0,
-                    experimental_validity INTEGER NOT NULL DEFAULT 1,
-                    updated_at REAL NOT NULL,
-                    PRIMARY KEY (run_id, sample_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS audit_events (
-                    event_id TEXT PRIMARY KEY,
-                    run_id TEXT NOT NULL,
-                    sample_id TEXT NOT NULL,
-                    timestamp REAL NOT NULL,
-                    event_type TEXT NOT NULL,
-                    actor TEXT NOT NULL,
-                    previous_state TEXT,
-                    new_state TEXT,
-                    details_json TEXT NOT NULL
-                );
-                """
-            )
+    def _upsert_sample(self, conn: Connection, values: Dict[str, Any]) -> None:
+        ins_cls = postgresql.insert if conn.dialect.name == "postgresql" else sqlite.insert
+        stmt = ins_cls(samples_table).values(**values)
+        update_cols = {k: stmt.excluded[k] for k in values if k not in ("run_id", "sample_id")}
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["run_id", "sample_id"],
+            set_=update_cols,
+        )
+        conn.execute(stmt)
 
     def init_run_samples(self, run_id: str) -> None:
         now = time.time()
-        with self._connect() as conn:
+        with self.engine.begin() as conn:
             for sid, spec in CONTAINER_SPECS.items():
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO samples
-                    (sample_id, run_id, container_type, reagent, initial_volume_ul, current_volume_ul,
-                     location, state, contaminated, process_completed, experimental_validity, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1, ?)
-                    """,
-                    (
-                        sid,
-                        run_id,
-                        spec["kind"],
-                        spec["reagent"],
-                        float(spec["initial_volume_ul"]),
-                        float(spec["initial_volume_ul"]),
-                        spec["station"],
-                        SampleState.VALID.value,
-                        now,
-                    ),
+                self._upsert_sample(
+                    conn,
+                    {
+                        "sample_id": sid,
+                        "run_id": run_id,
+                        "container_type": spec["kind"],
+                        "reagent": spec["reagent"],
+                        "initial_volume_ul": float(spec["initial_volume_ul"]),
+                        "current_volume_ul": float(spec["initial_volume_ul"]),
+                        "location": spec["station"],
+                        "state": SampleState.VALID.value,
+                        "contaminated": 0,
+                        "process_completed": 0,
+                        "experimental_validity": 1,
+                        "updated_at": now,
+                    },
                 )
                 self._append_event_conn(
                     conn,
@@ -125,7 +114,7 @@ class IntegrityLedger:
 
     def _append_event_conn(
         self,
-        conn: sqlite3.Connection,
+        conn: Connection,
         run_id: str,
         sample_id: str,
         event_type: str,
@@ -136,12 +125,17 @@ class IntegrityLedger:
     ) -> str:
         eid = str(uuid.uuid4())
         conn.execute(
-            """
-            INSERT INTO audit_events
-            (event_id, run_id, sample_id, timestamp, event_type, actor, previous_state, new_state, details_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (eid, run_id, sample_id, time.time(), event_type, actor, previous_state, new_state, json.dumps(details)),
+            audit_events_table.insert().values(
+                event_id=eid,
+                run_id=run_id,
+                sample_id=sample_id,
+                timestamp=time.time(),
+                event_type=event_type,
+                actor=actor,
+                previous_state=previous_state,
+                new_state=new_state,
+                details_json=json.dumps(details),
+            )
         )
         return eid
 
@@ -158,11 +152,19 @@ class IntegrityLedger:
         process_completed: Optional[bool] = None,
         details: Optional[Dict[str, Any]] = None,
     ) -> str:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM samples WHERE run_id = ? AND sample_id = ?",
-                (run_id, sample_id),
-            ).fetchone()
+        with self.engine.begin() as conn:
+            row = (
+                conn.execute(
+                    select(samples_table).where(
+                        and_(
+                            samples_table.c.run_id == run_id,
+                            samples_table.c.sample_id == sample_id,
+                        )
+                    )
+                )
+                .mappings()
+                .first()
+            )
             if row is None:
                 raise KeyError(f"Sample {sample_id} not found for run {run_id}")
 
@@ -181,13 +183,22 @@ class IntegrityLedger:
             exp_valid = 1 if target_state in (SampleState.VALID, SampleState.VERIFIED) and not contam else 0
 
             conn.execute(
-                """
-                UPDATE samples
-                SET location = ?, current_volume_ul = ?, state = ?, contaminated = ?,
-                    process_completed = ?, experimental_validity = ?, updated_at = ?
-                WHERE run_id = ? AND sample_id = ?
-                """,
-                (loc, vol, target_state.value, contam, comp, exp_valid, time.time(), run_id, sample_id),
+                update(samples_table)
+                .where(
+                    and_(
+                        samples_table.c.run_id == run_id,
+                        samples_table.c.sample_id == sample_id,
+                    )
+                )
+                .values(
+                    location=loc,
+                    current_volume_ul=vol,
+                    state=target_state.value,
+                    contaminated=contam,
+                    process_completed=comp,
+                    experimental_validity=exp_valid,
+                    updated_at=time.time(),
+                )
             )
             return self._append_event_conn(
                 conn,
@@ -201,22 +212,38 @@ class IntegrityLedger:
             )
 
     def get_samples(self, run_id: str) -> List[Dict[str, Any]]:
-        with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM samples WHERE run_id = ? ORDER BY sample_id", (run_id,)).fetchall()
+        with self.engine.connect() as conn:
+            rows = (
+                conn.execute(
+                    select(samples_table)
+                    .where(samples_table.c.run_id == run_id)
+                    .order_by(samples_table.c.sample_id.asc())
+                )
+                .mappings()
+                .all()
+            )
+            return [dict(r) for r in rows]
+
+    def list_recent_samples(self, limit: int = 100) -> List[Dict[str, Any]]:
+        with self.engine.connect() as conn:
+            rows = (
+                conn.execute(
+                    select(samples_table)
+                    .order_by(samples_table.c.updated_at.desc())
+                    .limit(limit)
+                )
+                .mappings()
+                .all()
+            )
             return [dict(r) for r in rows]
 
     def get_audit_trail(self, run_id: str, sample_id: Optional[str] = None) -> List[Dict[str, Any]]:
-        with self._connect() as conn:
+        with self.engine.connect() as conn:
+            stmt = select(audit_events_table).where(audit_events_table.c.run_id == run_id)
             if sample_id:
-                rows = conn.execute(
-                    "SELECT * FROM audit_events WHERE run_id = ? AND sample_id = ? ORDER BY timestamp ASC",
-                    (run_id, sample_id),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM audit_events WHERE run_id = ? ORDER BY timestamp ASC",
-                    (run_id,),
-                ).fetchall()
+                stmt = stmt.where(audit_events_table.c.sample_id == sample_id)
+            stmt = stmt.order_by(audit_events_table.c.timestamp.asc())
+            rows = conn.execute(stmt).mappings().all()
             out = []
             for r in rows:
                 d = dict(r)

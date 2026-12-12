@@ -134,6 +134,18 @@ class NodeHeartbeatRequest(BaseModel):
     telemetry: Optional[Dict[str, Any]] = None
 
 
+class NodeEventItem(BaseModel):
+    event_id: str = Field(min_length=4, max_length=128)
+    event_type: str = Field(min_length=2, max_length=64)
+    timestamp: float
+    payload: Dict[str, Any] = Field(default_factory=dict)
+
+
+class NodeEventsBatchRequest(BaseModel):
+    node_id: str = Field(min_length=2, max_length=80)
+    events: List[NodeEventItem] = Field(default_factory=list, max_length=500)
+
+
 class CreateUserRequest(BaseModel):
     username: str = Field(min_length=2, max_length=64)
     full_name: str = Field(min_length=2, max_length=120)
@@ -196,6 +208,7 @@ async def _broadcast(payload: Dict[str, Any]) -> None:
 
 
 # ── Public & Auth Endpoints ──────────────────────────────────────────────────
+@app.get("/health")
 @app.get("/api/health")
 def health() -> Dict[str, Any]:
     return {"status": "ok", "service": "LabSentinel AI", "version": "0.3.0", "faults_supported": len(FAULT_CATALOG)}
@@ -453,9 +466,7 @@ async def run_saved_experiment(exp_id: str, user: Dict[str, Any] = Depends(requi
 
 @app.get("/api/samples")
 def list_recent_samples(_: Dict[str, Any] = Depends(require_perm("read"))) -> List[Dict[str, Any]]:
-    with _orchestrator.ledger._connect() as conn:
-        rows = conn.execute("SELECT * FROM samples ORDER BY updated_at DESC LIMIT 100").fetchall()
-        return [dict(r) for r in rows]
+    return _orchestrator.ledger.list_recent_samples(limit=100)
 
 
 @app.post("/api/samples/{run_id}/{sample_id}/quarantine")
@@ -518,6 +529,16 @@ def node_heartbeat(req: NodeHeartbeatRequest, request: Request) -> Dict[str, Any
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid node token")
     _store.upsert_node(req.node_id, req.name, req.status, req.capabilities, req.telemetry)
     return {"ok": True, "node_id": req.node_id, "status": req.status}
+
+
+@app.post("/api/nodes/events")
+def ingest_node_events(req: NodeEventsBatchRequest, request: Request) -> Dict[str, Any]:
+    ntoken = request.headers.get("X-Node-Token")
+    if not verify_node_token(ntoken):
+        _store.log_audit(req.node_id, "NODE", "SECURITY", "NODE_AUTH_FAILED", outcome="DENIED")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid node token")
+    res = _store.ingest_node_events(req.node_id, [e.model_dump() for e in req.events])
+    return {"ok": True, "node_id": req.node_id, **res}
 
 
 @app.get("/api/nodes")
@@ -598,8 +619,13 @@ if (_DASHBOARD_DIST / "assets").exists():
 
 @app.get("/{full_path:path}", include_in_schema=False)
 def serve_spa(full_path: str) -> Response:
-    if full_path.startswith("api/") or full_path.startswith("ws/"):
+    if full_path == "api" or full_path.startswith("api/") or full_path == "ws" or full_path.startswith("ws/"):
         raise HTTPException(status_code=404, detail="Not Found")
+    if full_path:
+        dist_root = _DASHBOARD_DIST.resolve()
+        candidate = (dist_root / full_path).resolve()
+        if dist_root in candidate.parents and candidate.is_file():
+            return FileResponse(str(candidate))
     index_file = _DASHBOARD_DIST / "index.html"
     if index_file.exists():
         return FileResponse(str(index_file))

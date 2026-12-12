@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Tuple
@@ -9,7 +10,7 @@ from typing import Dict, Tuple
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
 ARTIFACTS_DIR = PROJECT_ROOT / "artifacts"
-DB_PATH = DATA_DIR / "labsentinel_ledger.db"
+DB_PATH = Path(os.environ.get("LABSENTINEL_DB_PATH", str(DATA_DIR / "labsentinel_ledger.db")))
 DATASET_DIR = DATA_DIR / "tracesafe_lab"
 MODELS_DIR = ARTIFACTS_DIR / "models"
 
