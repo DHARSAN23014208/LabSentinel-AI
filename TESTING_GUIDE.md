@@ -6,8 +6,8 @@ Activate the isolated environment (`.venv\Scripts\Activate.ps1`) and run:
 # 1. Vertical slice (nominal, F03 recovery, F06 quarantine, 18-fault catalog)
 pytest tests/test_vertical_slice.py -v
 
-# 2. 6-stage grasp, low-lift, vertical-lift, transfer, jitter, and F05 slip tests
-pytest tests/test_grasp_and_slip.py -v
+# 2. Grasp confirmation, relative displacement, slip detection, and F05 slip tests
+.venv\Scripts\python.exe -m pytest tests/test_grasp_and_slip.py -v
 
 # 3. Security, RBAC, CORS, WebSocket auth, node heartbeat, & experiment lifecycle
 pytest tests/test_platform_security.py -v

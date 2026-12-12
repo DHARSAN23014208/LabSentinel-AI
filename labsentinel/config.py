@@ -93,6 +93,18 @@ class SafetyLimits:
     step_timeout_s: float = 12.0
     abstention_confidence_threshold: float = 0.58
     auto_quarantine_drop_z_m: float = WORKBENCH_Z + 0.08
+    # Grasp confirmation, runtime slip monitoring, and placement verification thresholds
+    grasp_confirm_min_finger_force_n: float = 0.25
+    grasp_min_opening_m: float = 0.022
+    grasp_max_opening_m: float = 0.038
+    grasp_settle_steps: int = 160
+    slip_max_relative_displacement_m: float = 0.015
+    slip_min_finger_force_n: float = 0.20
+    slip_min_sample_z_m: float = WORKBENCH_Z + 0.025
+    slip_debounce_steps: int = 5
+    place_max_sample_xy_error_m: float = 0.08
+    place_min_detachment_opening_m: float = 0.040
+    place_max_detachment_force_n: float = 0.15
 
 
 SAFETY_LIMITS = SafetyLimits()
