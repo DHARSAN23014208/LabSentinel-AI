@@ -1,4 +1,4 @@
-"""Non-destructive SQLite platform store for users, sessions, experiments, nodes, and system audit."""
+"""Non-destructive SQLAlchemy 2.x platform store for users, sessions, experiments, nodes, and system audit."""
 
 from __future__ import annotations
 
@@ -7,99 +7,51 @@ import io
 import json
 import os
 from pathlib import Path
-import sqlite3
 import time
 from typing import Any, Dict, List, Optional
 import uuid
 
+from sqlalchemy import func, or_, select, update
+from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.engine import Engine
+
 from labsentinel.config import DB_PATH
+from labsentinel.integrity.database import (
+    create_db_engine,
+    ensure_schema,
+    experiments_table,
+    node_events_table,
+    resolve_database_url,
+    sessions_table,
+    simulation_nodes_table,
+    system_audit_table,
+    users_table,
+)
 from labsentinel.security.auth import Role, hash_password
 
 
 class PlatformStore:
-    """Extends the LabSentinel SQLite database without altering existing samples/audit_events."""
+    """Extends the LabSentinel database without altering existing samples/audit_events."""
 
-    def __init__(self, db_path: Path | str = DB_PATH) -> None:
+    def __init__(
+        self,
+        db_path: Path | str = DB_PATH,
+        database_url: Optional[str] = None,
+        engine: Optional[Engine] = None,
+    ) -> None:
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_schema()
+        if engine is not None:
+            self.engine = engine
+            self.database_url = str(engine.url)
+        else:
+            self.database_url = resolve_database_url(database_url=database_url, db_path=db_path)
+            self.engine = create_db_engine(self.database_url)
+        ensure_schema(self.engine)
         self._bootstrap_default_users()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        return conn
-
-    def _init_schema(self) -> None:
-        with self._connect() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS users (
-                    user_id TEXT PRIMARY KEY,
-                    username TEXT UNIQUE NOT NULL,
-                    full_name TEXT NOT NULL,
-                    role TEXT NOT NULL,
-                    password_hash TEXT NOT NULL,
-                    active INTEGER NOT NULL DEFAULT 1,
-                    created_at REAL NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS sessions (
-                    session_id TEXT PRIMARY KEY,
-                    user_id TEXT NOT NULL,
-                    issued_at REAL NOT NULL,
-                    expires_at REAL NOT NULL,
-                    revoked INTEGER NOT NULL DEFAULT 0,
-                    FOREIGN KEY (user_id) REFERENCES users(user_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS experiments (
-                    exp_id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    description TEXT NOT NULL,
-                    workflow TEXT NOT NULL,
-                    sample_ids_json TEXT NOT NULL,
-                    fault_code TEXT,
-                    severity TEXT,
-                    seed INTEGER NOT NULL DEFAULT 42,
-                    status TEXT NOT NULL DEFAULT 'CREATED',
-                    run_id TEXT,
-                    result_summary_json TEXT,
-                    created_by TEXT NOT NULL,
-                    created_at REAL NOT NULL,
-                    updated_at REAL NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS simulation_nodes (
-                    node_id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    last_heartbeat REAL NOT NULL,
-                    capabilities_json TEXT NOT NULL,
-                    latest_telemetry_json TEXT
-                );
-
-                CREATE TABLE IF NOT EXISTS system_audit (
-                    audit_id TEXT PRIMARY KEY,
-                    timestamp REAL NOT NULL,
-                    actor TEXT NOT NULL,
-                    role TEXT NOT NULL,
-                    category TEXT NOT NULL,
-                    action TEXT NOT NULL,
-                    target TEXT,
-                    outcome TEXT NOT NULL,
-                    details_json TEXT NOT NULL
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_sys_audit_ts ON system_audit(timestamp DESC);
-                CREATE INDEX IF NOT EXISTS idx_exp_created ON experiments(created_at DESC);
-                """
-            )
-
     def _bootstrap_default_users(self) -> None:
-        with self._connect() as conn:
-            cnt = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        with self.engine.begin() as conn:
+            cnt = conn.execute(select(func.count()).select_from(users_table)).scalar_one()
             if cnt > 0:
                 return
             now = time.time()
@@ -109,70 +61,145 @@ class PlatformStore:
                 ("operator", "Robot Operator", Role.OPERATOR.value, os.environ.get("LABSENTINEL_OPERATOR_PASS", "Operator!2026")),
                 ("viewer", "Lab Observer", Role.VIEWER.value, os.environ.get("LABSENTINEL_VIEWER_PASS", "Viewer!2026")),
             ]
+            ins_cls = postgresql.insert if conn.dialect.name == "postgresql" else sqlite.insert
             for uname, fname, role, pw in defaults:
-                conn.execute(
-                    "INSERT INTO users (user_id, username, full_name, role, password_hash, active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
-                    (f"usr_{uuid.uuid4().hex[:8]}", uname, fname, role, hash_password(pw), now),
+                stmt = (
+                    ins_cls(users_table)
+                    .values(
+                        user_id=f"usr_{uuid.uuid4().hex[:8]}",
+                        username=uname,
+                        full_name=fname,
+                        role=role,
+                        password_hash=hash_password(pw),
+                        active=1,
+                        created_at=now,
+                    )
+                    .on_conflict_do_nothing(index_elements=["username"])
                 )
+                conn.execute(stmt)
 
     def get_user_by_username(self, username: str) -> Optional[Dict[str, Any]]:
-        with self._connect() as conn:
-            row = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+        with self.engine.connect() as conn:
+            row = conn.execute(select(users_table).where(users_table.c.username == username)).mappings().first()
             return dict(row) if row else None
 
     def get_user_by_id(self, user_id: str) -> Optional[Dict[str, Any]]:
-        with self._connect() as conn:
-            row = conn.execute("SELECT user_id, username, full_name, role, active, created_at FROM users WHERE user_id = ?", (user_id,)).fetchone()
+        with self.engine.connect() as conn:
+            row = (
+                conn.execute(
+                    select(
+                        users_table.c.user_id,
+                        users_table.c.username,
+                        users_table.c.full_name,
+                        users_table.c.role,
+                        users_table.c.active,
+                        users_table.c.created_at,
+                    ).where(users_table.c.user_id == user_id)
+                )
+                .mappings()
+                .first()
+            )
             return dict(row) if row else None
 
     def list_users(self) -> List[Dict[str, Any]]:
-        with self._connect() as conn:
-            rows = conn.execute("SELECT user_id, username, full_name, role, active, created_at FROM users ORDER BY created_at ASC").fetchall()
+        with self.engine.connect() as conn:
+            rows = (
+                conn.execute(
+                    select(
+                        users_table.c.user_id,
+                        users_table.c.username,
+                        users_table.c.full_name,
+                        users_table.c.role,
+                        users_table.c.active,
+                        users_table.c.created_at,
+                    ).order_by(users_table.c.created_at.asc())
+                )
+                .mappings()
+                .all()
+            )
             return [dict(r) for r in rows]
 
     def create_user(self, username: str, full_name: str, role: str, password: str) -> Dict[str, Any]:
         uid = f"usr_{uuid.uuid4().hex[:8]}"
         now = time.time()
-        with self._connect() as conn:
+        role_val = Role(role).value
+        with self.engine.begin() as conn:
             conn.execute(
-                "INSERT INTO users (user_id, username, full_name, role, password_hash, active, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
-                (uid, username, full_name, Role(role).value, hash_password(password), now),
+                users_table.insert().values(
+                    user_id=uid,
+                    username=username,
+                    full_name=full_name,
+                    role=role_val,
+                    password_hash=hash_password(password),
+                    active=1,
+                    created_at=now,
+                )
             )
-        return {"user_id": uid, "username": username, "full_name": full_name, "role": Role(role).value, "active": 1, "created_at": now}
+        return {"user_id": uid, "username": username, "full_name": full_name, "role": role_val, "active": 1, "created_at": now}
 
     def update_user_role(self, user_id: str, role: str, active: Optional[bool] = None) -> bool:
-        with self._connect() as conn:
-            if active is None:
-                cur = conn.execute("UPDATE users SET role = ? WHERE user_id = ?", (Role(role).value, user_id))
-            else:
-                cur = conn.execute("UPDATE users SET role = ?, active = ? WHERE user_id = ?", (Role(role).value, int(active), user_id))
-            return cur.rowcount > 0
+        vals: Dict[str, Any] = {"role": Role(role).value}
+        if active is not None:
+            vals["active"] = int(active)
+        with self.engine.begin() as conn:
+            res = conn.execute(update(users_table).where(users_table.c.user_id == user_id).values(**vals))
+            return res.rowcount > 0
 
     def create_session(self, user_id: str, ttl_seconds: int) -> Dict[str, Any]:
         sid = f"sess_{uuid.uuid4().hex[:12]}"
         now = time.time()
         exp = now + ttl_seconds
-        with self._connect() as conn:
-            conn.execute("INSERT INTO sessions (session_id, user_id, issued_at, expires_at, revoked) VALUES (?, ?, ?, ?, 0)", (sid, user_id, now, exp))
+        with self.engine.begin() as conn:
+            conn.execute(
+                sessions_table.insert().values(
+                    session_id=sid,
+                    user_id=user_id,
+                    issued_at=now,
+                    expires_at=exp,
+                    revoked=0,
+                )
+            )
         return {"session_id": sid, "issued_at": now, "expires_at": exp}
 
     def is_session_valid(self, session_id: str) -> bool:
-        with self._connect() as conn:
-            row = conn.execute("SELECT expires_at, revoked FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+        with self.engine.connect() as conn:
+            row = (
+                conn.execute(
+                    select(sessions_table.c.expires_at, sessions_table.c.revoked).where(
+                        sessions_table.c.session_id == session_id
+                    )
+                )
+                .mappings()
+                .first()
+            )
             if not row:
                 return False
             return int(row["revoked"]) == 0 and float(row["expires_at"]) > time.time()
 
     def revoke_session(self, session_id: str) -> None:
-        with self._connect() as conn:
-            conn.execute("UPDATE sessions SET revoked = 1 WHERE session_id = ?", (session_id,))
+        with self.engine.begin() as conn:
+            conn.execute(update(sessions_table).where(sessions_table.c.session_id == session_id).values(revoked=1))
 
     def list_sessions(self) -> List[Dict[str, Any]]:
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT s.session_id, s.user_id, u.username, u.role, s.issued_at, s.expires_at, s.revoked "
-                "FROM sessions s JOIN users u ON s.user_id = u.user_id ORDER BY s.issued_at DESC LIMIT 50"
-            ).fetchall()
+        with self.engine.connect() as conn:
+            rows = (
+                conn.execute(
+                    select(
+                        sessions_table.c.session_id,
+                        sessions_table.c.user_id,
+                        users_table.c.username,
+                        users_table.c.role,
+                        sessions_table.c.issued_at,
+                        sessions_table.c.expires_at,
+                        sessions_table.c.revoked,
+                    )
+                    .select_from(sessions_table.join(users_table, sessions_table.c.user_id == users_table.c.user_id))
+                    .order_by(sessions_table.c.issued_at.desc())
+                    .limit(50)
+                )
+                .mappings()
+                .all()
+            )
             return [dict(r) for r in rows]
 
     def create_experiment(
@@ -188,27 +215,41 @@ class PlatformStore:
     ) -> Dict[str, Any]:
         eid = f"exp_{uuid.uuid4().hex[:8]}"
         now = time.time()
-        with self._connect() as conn:
+        with self.engine.begin() as conn:
             conn.execute(
-                """
-                INSERT INTO experiments
-                (exp_id, name, description, workflow, sample_ids_json, fault_code, severity, seed, status, created_by, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CREATED', ?, ?, ?)
-                """,
-                (eid, name, description, workflow, json.dumps(sample_ids), fault_code, severity, seed, created_by, now, now),
+                experiments_table.insert().values(
+                    exp_id=eid,
+                    name=name,
+                    description=description,
+                    workflow=workflow,
+                    sample_ids_json=json.dumps(sample_ids),
+                    fault_code=fault_code,
+                    severity=severity,
+                    seed=seed,
+                    status="CREATED",
+                    created_by=created_by,
+                    created_at=now,
+                    updated_at=now,
+                )
             )
         return self.get_experiment(eid)  # type: ignore[return-value]
 
     def update_experiment_run(self, exp_id: str, status: str, run_id: Optional[str], result_summary: Optional[Dict[str, Any]]) -> None:
-        with self._connect() as conn:
+        with self.engine.begin() as conn:
             conn.execute(
-                "UPDATE experiments SET status = ?, run_id = ?, result_summary_json = ?, updated_at = ? WHERE exp_id = ?",
-                (status, run_id, json.dumps(result_summary) if result_summary is not None else None, time.time(), exp_id),
+                update(experiments_table)
+                .where(experiments_table.c.exp_id == exp_id)
+                .values(
+                    status=status,
+                    run_id=run_id,
+                    result_summary_json=json.dumps(result_summary) if result_summary is not None else None,
+                    updated_at=time.time(),
+                )
             )
 
     def get_experiment(self, exp_id: str) -> Optional[Dict[str, Any]]:
-        with self._connect() as conn:
-            row = conn.execute("SELECT * FROM experiments WHERE exp_id = ?", (exp_id,)).fetchone()
+        with self.engine.connect() as conn:
+            row = conn.execute(select(experiments_table).where(experiments_table.c.exp_id == exp_id)).mappings().first()
             if not row:
                 return None
             d = dict(row)
@@ -218,8 +259,12 @@ class PlatformStore:
             return d
 
     def list_experiments(self) -> List[Dict[str, Any]]:
-        with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM experiments ORDER BY created_at DESC LIMIT 100").fetchall()
+        with self.engine.connect() as conn:
+            rows = (
+                conn.execute(select(experiments_table).order_by(experiments_table.c.created_at.desc()).limit(100))
+                .mappings()
+                .all()
+            )
             out = []
             for r in rows:
                 d = dict(r)
@@ -230,22 +275,36 @@ class PlatformStore:
             return out
 
     def upsert_node(self, node_id: str, name: str, status: str, capabilities: Dict[str, Any], telemetry: Optional[Dict[str, Any]] = None) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO simulation_nodes (node_id, name, status, last_heartbeat, capabilities_json, latest_telemetry_json)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(node_id) DO UPDATE SET
-                    name=excluded.name, status=excluded.status, last_heartbeat=excluded.last_heartbeat,
-                    capabilities_json=excluded.capabilities_json, latest_telemetry_json=excluded.latest_telemetry_json
-                """,
-                (node_id, name, status, time.time(), json.dumps(capabilities), json.dumps(telemetry) if telemetry else None),
+        with self.engine.begin() as conn:
+            ins_cls = postgresql.insert if conn.dialect.name == "postgresql" else sqlite.insert
+            stmt = ins_cls(simulation_nodes_table).values(
+                node_id=node_id,
+                name=name,
+                status=status,
+                last_heartbeat=time.time(),
+                capabilities_json=json.dumps(capabilities),
+                latest_telemetry_json=json.dumps(telemetry) if telemetry else None,
             )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["node_id"],
+                set_={
+                    "name": stmt.excluded.name,
+                    "status": stmt.excluded.status,
+                    "last_heartbeat": stmt.excluded.last_heartbeat,
+                    "capabilities_json": stmt.excluded.capabilities_json,
+                    "latest_telemetry_json": stmt.excluded.latest_telemetry_json,
+                },
+            )
+            conn.execute(stmt)
 
     def list_nodes(self, stale_after_s: float = 15.0) -> List[Dict[str, Any]]:
         now = time.time()
-        with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM simulation_nodes ORDER BY last_heartbeat DESC").fetchall()
+        with self.engine.connect() as conn:
+            rows = (
+                conn.execute(select(simulation_nodes_table).order_by(simulation_nodes_table.c.last_heartbeat.desc()))
+                .mappings()
+                .all()
+            )
             out = []
             for r in rows:
                 d = dict(r)
@@ -256,6 +315,40 @@ class PlatformStore:
                     d["status"] = "OFFLINE"
                 out.append(d)
             return out
+
+    def ingest_node_events(self, node_id: str, events: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Idempotently ingest offline node events keyed by unique event_id."""
+        now = time.time()
+        acked_ids: List[str] = []
+        inserted_count = 0
+        duplicate_count = 0
+        with self.engine.begin() as conn:
+            ins_cls = postgresql.insert if conn.dialect.name == "postgresql" else sqlite.insert
+            for ev in events:
+                eid = str(ev["event_id"])
+                stmt = (
+                    ins_cls(node_events_table)
+                    .values(
+                        event_id=eid,
+                        node_id=node_id,
+                        event_type=str(ev["event_type"]),
+                        timestamp=float(ev.get("timestamp", now)),
+                        payload_json=json.dumps(ev.get("payload", {})),
+                        received_at=now,
+                    )
+                    .on_conflict_do_nothing(index_elements=["event_id"])
+                )
+                res = conn.execute(stmt)
+                if res.rowcount and res.rowcount > 0:
+                    inserted_count += 1
+                else:
+                    duplicate_count += 1
+                acked_ids.append(eid)
+        return {
+            "acked_event_ids": acked_ids,
+            "inserted_count": inserted_count,
+            "duplicate_count": duplicate_count,
+        }
 
     def log_audit(
         self,
@@ -268,27 +361,39 @@ class PlatformStore:
         details: Optional[Dict[str, Any]] = None,
     ) -> str:
         aid = f"aud_{uuid.uuid4().hex[:10]}"
-        with self._connect() as conn:
+        with self.engine.begin() as conn:
             conn.execute(
-                "INSERT INTO system_audit (audit_id, timestamp, actor, role, category, action, target, outcome, details_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (aid, time.time(), actor, role, category, action, target, outcome, json.dumps(details or {})),
+                system_audit_table.insert().values(
+                    audit_id=aid,
+                    timestamp=time.time(),
+                    actor=actor,
+                    role=role,
+                    category=category,
+                    action=action,
+                    target=target,
+                    outcome=outcome,
+                    details_json=json.dumps(details or {}),
+                )
             )
         return aid
 
     def query_audit(self, category: Optional[str] = None, search: Optional[str] = None, limit: int = 200) -> List[Dict[str, Any]]:
-        with self._connect() as conn:
-            sql = "SELECT * FROM system_audit WHERE 1=1"
-            params: List[Any] = []
+        with self.engine.connect() as conn:
+            stmt = select(system_audit_table)
             if category:
-                sql += " AND category = ?"
-                params.append(category)
+                stmt = stmt.where(system_audit_table.c.category == category)
             if search:
-                sql += " AND (actor LIKE ? OR action LIKE ? OR target LIKE ? OR details_json LIKE ?)"
                 like = f"%{search}%"
-                params.extend([like, like, like, like])
-            sql += " ORDER BY timestamp DESC LIMIT ?"
-            params.append(limit)
-            rows = conn.execute(sql, params).fetchall()
+                stmt = stmt.where(
+                    or_(
+                        system_audit_table.c.actor.ilike(like),
+                        system_audit_table.c.action.ilike(like),
+                        system_audit_table.c.target.ilike(like),
+                        system_audit_table.c.details_json.ilike(like),
+                    )
+                )
+            stmt = stmt.order_by(system_audit_table.c.timestamp.desc()).limit(limit)
+            rows = conn.execute(stmt).mappings().all()
             out = []
             for r in rows:
                 d = dict(r)

@@ -212,6 +212,8 @@ npm run dev
 | [SAFETY_DESIGN.md](SAFETY_DESIGN.md) | Non-bypassable deterministic `SafetySupervisor` specification |
 | [DATASET_SCHEMA.md](DATASET_SCHEMA.md) | TraceSafe-Lab 3,240-trajectory schema & leakage-free splits |
 | [BENCHMARK_PROTOCOL.md](BENCHMARK_PROTOCOL.md) | Baselines `B0`–`B5`, experiments `E1`–`E8` & bootstrap CIs |
+| [DATABASE_SCHEMA.md](DATABASE_SCHEMA.md) | SQLAlchemy 2.x Neon PostgreSQL + SQLite & offline node journal schema |
+| [DEPLOYMENT_GUIDE.md](DEPLOYMENT_GUIDE.md) | Zero-cost Render Docker + Neon PostgreSQL deployment & migration guide |
 | [DIGITAL_TWIN_UPGRADE_PLAN.md](DIGITAL_TWIN_UPGRADE_PLAN.md) | Inspection & upgrade plan for photorealistic 3D Digital Twin |
 | [DIGITAL_TWIN_IMPLEMENTATION.md](DIGITAL_TWIN_IMPLEMENTATION.md) | Implemented PBR materials, cameras, synchronization & test results |
 | [LIMITATIONS.md](LIMITATIONS.md) | Explicit simulation & perception boundaries |

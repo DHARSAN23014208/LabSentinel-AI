@@ -2,15 +2,13 @@ services:
   - type: web
     name: labsentinel
     runtime: docker
-    plan: starter
+    plan: free
     healthCheckPath: /health
-    disk:
-      name: labsentinel-data
-      mountPath: /var/data
-      sizeGB: 1
     envVars:
-      - key: LABSENTINEL_DB_PATH
-        value: /var/data/labsentinel_ledger.db
+      - key: DATABASE_URL
+        sync: false
+      - key: LABSENTINEL_REQUIRE_DATABASE_URL
+        value: "true"
       - key: LABSENTINEL_SECRET_KEY
         generateValue: true
       - key: LABSENTINEL_NODE_TOKEN
