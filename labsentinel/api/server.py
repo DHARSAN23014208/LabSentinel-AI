@@ -196,6 +196,7 @@ async def _broadcast(payload: Dict[str, Any]) -> None:
 
 
 # ── Public & Auth Endpoints ──────────────────────────────────────────────────
+@app.get("/health")
 @app.get("/api/health")
 def health() -> Dict[str, Any]:
     return {"status": "ok", "service": "LabSentinel AI", "version": "0.3.0", "faults_supported": len(FAULT_CATALOG)}
@@ -598,8 +599,13 @@ if (_DASHBOARD_DIST / "assets").exists():
 
 @app.get("/{full_path:path}", include_in_schema=False)
 def serve_spa(full_path: str) -> Response:
-    if full_path.startswith("api/") or full_path.startswith("ws/"):
+    if full_path == "api" or full_path.startswith("api/") or full_path == "ws" or full_path.startswith("ws/"):
         raise HTTPException(status_code=404, detail="Not Found")
+    if full_path:
+        dist_root = _DASHBOARD_DIST.resolve()
+        candidate = (dist_root / full_path).resolve()
+        if dist_root in candidate.parents and candidate.is_file():
+            return FileResponse(str(candidate))
     index_file = _DASHBOARD_DIST / "index.html"
     if index_file.exists():
         return FileResponse(str(index_file))

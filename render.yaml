@@ -1,17 +1,27 @@
 services:
   - type: web
-    name: labsentinel-api
-    runtime: python
-    plan: free
-    buildCommand: pip install -r requirements.txt && cd dashboard && npm install && npm run build
-    startCommand: uvicorn labsentinel.api.server:app --host 0.0.0.0 --port $PORT
-    healthCheckPath: /api/health
+    name: labsentinel
+    runtime: docker
+    plan: starter
+    healthCheckPath: /health
+    disk:
+      name: labsentinel-data
+      mountPath: /var/data
+      sizeGB: 1
     envVars:
-      - key: PYTHON_VERSION
-        value: 3.11.9
+      - key: LABSENTINEL_DB_PATH
+        value: /var/data/labsentinel_ledger.db
       - key: LABSENTINEL_SECRET_KEY
         generateValue: true
       - key: LABSENTINEL_NODE_TOKEN
         generateValue: true
       - key: LABSENTINEL_CORS_ORIGINS
-        value: https://labsentinel-api-rx40.onrender.com
+        value: https://labsentinel.onrender.com
+      - key: LABSENTINEL_ADMIN_PASS
+        sync: false
+      - key: LABSENTINEL_RESEARCHER_PASS
+        sync: false
+      - key: LABSENTINEL_OPERATOR_PASS
+        sync: false
+      - key: LABSENTINEL_VIEWER_PASS
+        sync: false
