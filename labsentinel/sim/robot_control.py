@@ -7,10 +7,29 @@ from typing import Callable, List, Optional, Tuple
 import mujoco
 import numpy as np
 
-from labsentinel.config import SAFETY_LIMITS, STATIONS
+from labsentinel.config import SAFETY_LIMITS, STATIONS, WORKBENCH_Z
 
 ARM_JOINTS = ["j1_pan", "j2_lift", "j3_elbow", "j4_wrist_pitch", "j5_wrist_roll"]
 GRIPPER_JOINTS = ["j_finger_left", "j_finger_right"]
+
+
+@dataclass
+class GraspMonitorState:
+    """Lightweight runtime state for pre-lift grasp confirmation and slip detection."""
+
+    target_body_name: str
+    initial_rel_pos: np.ndarray
+    current_rel_pos: np.ndarray
+    max_relative_displacement_m: float = 0.0
+    current_relative_displacement_m: float = 0.0
+    left_finger_force_n: float = 0.0
+    right_finger_force_n: float = 0.0
+    gripper_opening_m: float = 0.0
+    sample_height_m: float = 0.0
+    grasp_confirmed: bool = False
+    slip_detected: bool = False
+    failure_reason: Optional[str] = None
+    consecutive_slip_steps: int = 0
 
 
 @dataclass
@@ -20,6 +39,7 @@ class ControlStepResult:
     final_ee_pos: np.ndarray
     max_contact_force: float
     aborted_reason: Optional[str] = None
+    grasp_state: Optional[GraspMonitorState] = None
 
 
 class RobotController:
@@ -46,6 +66,78 @@ class RobotController:
 
     def get_ee_position(self) -> np.ndarray:
         return self.data.site_xpos[self.ee_site_id].copy()
+
+    def get_ee_rotation(self) -> np.ndarray:
+        return self.data.site_xmat[self.ee_site_id].reshape(3, 3).copy()
+
+    def compute_sample_rel_pos(self, body_name: str) -> np.ndarray:
+        """Sample position in the end-effector frame: R_ee.T @ (sample_pos - ee_pos)."""
+        r_ee = self.get_ee_rotation()
+        sample_pos = self.get_body_position(body_name)
+        ee_pos = self.get_ee_position()
+        return r_ee.T @ (sample_pos - ee_pos)
+
+    def confirm_grasp(self, body_name: str) -> GraspMonitorState:
+        """Verify bilateral finger contact and valid gripper opening before lifting."""
+        left_f, right_f = self.get_touch_forces()
+        opening = self.get_gripper_opening()
+        sample_pos = self.get_body_position(body_name)
+        rel_0 = self.compute_sample_rel_pos(body_name)
+
+        bilateral_ok = (
+            left_f >= SAFETY_LIMITS.grasp_confirm_min_finger_force_n
+            and right_f >= SAFETY_LIMITS.grasp_confirm_min_finger_force_n
+        )
+        opening_ok = SAFETY_LIMITS.grasp_min_opening_m <= opening <= SAFETY_LIMITS.grasp_max_opening_m
+        confirmed = bool(bilateral_ok and opening_ok)
+
+        return GraspMonitorState(
+            target_body_name=body_name,
+            initial_rel_pos=rel_0.copy(),
+            current_rel_pos=rel_0.copy(),
+            left_finger_force_n=left_f,
+            right_finger_force_n=right_f,
+            gripper_opening_m=opening,
+            sample_height_m=float(sample_pos[2]),
+            grasp_confirmed=confirmed,
+            slip_detected=False,
+            failure_reason=None if confirmed else "grasp_not_confirmed",
+        )
+
+    def _update_grasp_monitor(self, monitor: GraspMonitorState) -> Optional[str]:
+        """Update grasp telemetry and return failure reason if debounced slip is detected."""
+        rel_cur = self.compute_sample_rel_pos(monitor.target_body_name)
+        disp = float(np.linalg.norm(rel_cur - monitor.initial_rel_pos))
+        left_f, right_f = self.get_touch_forces()
+        opening = self.get_gripper_opening()
+        sample_z = float(self.get_body_position(monitor.target_body_name)[2])
+
+        monitor.current_rel_pos = rel_cur
+        monitor.current_relative_displacement_m = disp
+        if disp > monitor.max_relative_displacement_m:
+            monitor.max_relative_displacement_m = disp
+        monitor.left_finger_force_n = left_f
+        monitor.right_finger_force_n = right_f
+        monitor.gripper_opening_m = opening
+        monitor.sample_height_m = sample_z
+
+        reasons: List[str] = []
+        if disp > SAFETY_LIMITS.slip_max_relative_displacement_m:
+            reasons.append("relative_displacement_exceeded")
+        if left_f < SAFETY_LIMITS.slip_min_finger_force_n or right_f < SAFETY_LIMITS.slip_min_finger_force_n:
+            reasons.append("finger_contact_lost")
+        if sample_z < SAFETY_LIMITS.slip_min_sample_z_m:
+            reasons.append("sample_dropped")
+
+        if reasons:
+            monitor.consecutive_slip_steps += 1
+            if monitor.consecutive_slip_steps >= SAFETY_LIMITS.slip_debounce_steps:
+                monitor.slip_detected = True
+                monitor.failure_reason = "+".join(reasons)
+                return monitor.failure_reason
+        else:
+            monitor.consecutive_slip_steps = 0
+        return None
 
     def get_gripper_opening(self) -> float:
         l_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, "j_finger_left")
@@ -169,26 +261,44 @@ class RobotController:
         max_steps: int = 350,
         tol: float = 0.012,
         on_step: Optional[Callable[[int], None]] = None,
+        grasp_monitor: Optional[GraspMonitorState] = None,
+        ramp_steps: Optional[int] = None,
     ) -> ControlStepResult:
         """Move ee_site smoothly to target_pos using IK + PD joint control."""
         if self.emergency_stopped:
-            return ControlStepResult(False, 0, self.get_ee_position(), 0.0, "emergency_stopped")
+            return ControlStepResult(
+                False, 0, self.get_ee_position(), 0.0, "emergency_stopped", grasp_state=grasp_monitor
+            )
+
+        if grasp_monitor is not None and not grasp_monitor.grasp_confirmed:
+            return ControlStepResult(
+                False, 0, self.get_ee_position(), 0.0, "grasp_not_confirmed", grasp_state=grasp_monitor
+            )
 
         # Workspace safety clamp (unless fault injected)
         xy_dist = float(np.linalg.norm(target_pos[:2]))
         if xy_dist > SAFETY_LIMITS.max_ee_workspace_radius_m:
-            return ControlStepResult(False, 0, self.get_ee_position(), 0.0, "outside_workspace_radius")
+            return ControlStepResult(
+                False, 0, self.get_ee_position(), 0.0, "outside_workspace_radius", grasp_state=grasp_monitor
+            )
 
         q_goal, ik_ok = self.solve_ik(target_pos)
         q_start = self.get_joint_positions()
         max_f = 0.0
-        ramp_steps = min(140, max_steps // 2)
+        effective_ramp = (
+            min(max_steps, max(1, ramp_steps)) if ramp_steps is not None else min(140, max_steps // 2)
+        )
 
         for s in range(max_steps):
             if self.emergency_stopped:
-                return ControlStepResult(False, s, self.get_ee_position(), max_f, "emergency_stopped")
-            alpha = min(1.0, (s + 1) / max(1, ramp_steps))
+                return ControlStepResult(
+                    False, s, self.get_ee_position(), max_f, "emergency_stopped", grasp_state=grasp_monitor
+                )
+            alpha = min(1.0, (s + 1) / max(1, effective_ramp))
             q_ref = (1.0 - alpha) * q_start + alpha * q_goal + self.joint_bias
+            if grasp_monitor is not None:
+                # Keep wrist vertical downward during carried-sample transport
+                q_ref[3] = np.pi - (q_ref[1] + q_ref[2]) + self.joint_bias[3]
             for idx in range(5):
                 self.data.ctrl[idx] = q_ref[idx]
             mujoco.mj_step(self.model, self.data)
@@ -199,11 +309,26 @@ class RobotController:
             if f > max_f:
                 max_f = f
 
-            if s > ramp_steps and np.linalg.norm(self.get_ee_position() - target_pos) < tol:
-                return ControlStepResult(True, s + 1, self.get_ee_position(), max_f)
+            if grasp_monitor is not None:
+                slip_reason = self._update_grasp_monitor(grasp_monitor)
+                if slip_reason is not None:
+                    self.controlled_stop()
+                    return ControlStepResult(
+                        False,
+                        s + 1,
+                        self.get_ee_position(),
+                        max_f,
+                        aborted_reason="grasp_slip_detected",
+                        grasp_state=grasp_monitor,
+                    )
+
+            if s > effective_ramp and np.linalg.norm(self.get_ee_position() - target_pos) < tol:
+                return ControlStepResult(True, s + 1, self.get_ee_position(), max_f, grasp_state=grasp_monitor)
 
         dist = float(np.linalg.norm(self.get_ee_position() - target_pos))
-        return ControlStepResult(dist < tol * 2.5 and ik_ok, max_steps, self.get_ee_position(), max_f)
+        return ControlStepResult(
+            dist < tol * 2.5 and ik_ok, max_steps, self.get_ee_position(), max_f, grasp_state=grasp_monitor
+        )
 
     def get_body_position(self, body_name: str) -> np.ndarray:
         bid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, body_name)
@@ -216,44 +341,141 @@ class RobotController:
         place_offset: Tuple[float, float, float] = (0.0, 0.0, 0.045),
         on_step: Optional[Callable[[int], None]] = None,
     ) -> ControlStepResult:
-        """Collision-aware hover -> descend -> grasp -> lift -> transport -> place."""
+        """Collision-aware hover -> descend -> grasp confirm -> lift -> transport -> verified place."""
         obj_pos = self.get_body_position(body_name)
         hover_z = max(obj_pos[2] + 0.12, 0.92)
+        total_steps = 0
+        max_f = 0.0
 
         # 1. Open gripper & hover above object
         self.set_gripper(closed=False, steps=50, on_step=on_step)
-        r1 = self.move_to_position(np.array([obj_pos[0], obj_pos[1], hover_z]), max_steps=420, tol=0.022, on_step=on_step)
+        r1 = self.move_to_position(
+            np.array([obj_pos[0], obj_pos[1], hover_z]), max_steps=420, tol=0.022, on_step=on_step
+        )
+        total_steps += r1.steps_taken
+        max_f = max(max_f, r1.max_contact_force)
         if not r1.success:
-            return r1
+            return ControlStepResult(False, total_steps, r1.final_ee_pos, max_f, r1.aborted_reason)
 
         # 2. Descend to grasp height
         grasp_pos = np.array([obj_pos[0], obj_pos[1], obj_pos[2] + 0.002])
         r2 = self.move_to_position(grasp_pos, max_steps=240, tol=0.018, on_step=on_step)
+        total_steps += r2.steps_taken
+        max_f = max(max_f, r2.max_contact_force)
         if not r2.success:
-            return r2
+            return ControlStepResult(False, total_steps, r2.final_ee_pos, max_f, r2.aborted_reason)
 
-        # 3. Close gripper
-        self.set_gripper(closed=True, steps=90, on_step=on_step)
+        # 3. Close gripper, settle, and confirm bilateral grasp before lifting
+        settle_steps = SAFETY_LIMITS.grasp_settle_steps
+        self.set_gripper(closed=True, steps=settle_steps, on_step=on_step)
+        total_steps += settle_steps
+        max_f = max(max_f, self.get_max_contact_force())
+        if self.emergency_stopped:
+            return ControlStepResult(False, total_steps, self.get_ee_position(), max_f, "emergency_stopped")
 
-        # 4. Lift
-        r3 = self.move_to_position(np.array([obj_pos[0], obj_pos[1], hover_z]), max_steps=240, tol=0.022, on_step=on_step)
+        monitor = self.confirm_grasp(body_name)
+        if not monitor.grasp_confirmed:
+            # Do NOT lift, transport, or auto-open gripper on unconfirmed grasp
+            return ControlStepResult(
+                False,
+                total_steps,
+                self.get_ee_position(),
+                max_f,
+                aborted_reason="grasp_not_confirmed",
+                grasp_state=monitor,
+            )
+
+        # 4. Lift with runtime slip monitoring
+        r3 = self.move_to_position(
+            np.array([obj_pos[0], obj_pos[1], hover_z]),
+            max_steps=320,
+            tol=0.022,
+            on_step=on_step,
+            grasp_monitor=monitor,
+            ramp_steps=200,
+        )
+        total_steps += r3.steps_taken
+        max_f = max(max_f, r3.max_contact_force)
         if not r3.success:
-            return r3
+            return ControlStepResult(
+                False, total_steps, r3.final_ee_pos, max_f, r3.aborted_reason, grasp_state=monitor
+            )
 
-        # 5. Transport above destination station
+        # 5. Transport above destination station with smooth ramp & slip monitoring
         sx, sy, sz = STATIONS[target_station]
         dest_hover = np.array([sx + place_offset[0], sy + place_offset[1], hover_z])
-        r4 = self.move_to_position(dest_hover, max_steps=420, tol=0.022, on_step=on_step)
+        r4 = self.move_to_position(
+            dest_hover,
+            max_steps=750,
+            tol=0.022,
+            on_step=on_step,
+            grasp_monitor=monitor,
+            ramp_steps=615,
+        )
+        total_steps += r4.steps_taken
+        max_f = max(max_f, r4.max_contact_force)
         if not r4.success:
-            return r4
+            return ControlStepResult(
+                False, total_steps, r4.final_ee_pos, max_f, r4.aborted_reason, grasp_state=monitor
+            )
 
-        # 6. Lower & release
+        # 6. Lower to placement pose; release ONLY if placement motion succeeded
         dest_place = np.array([sx + place_offset[0], sy + place_offset[1], sz + place_offset[2]])
-        r5 = self.move_to_position(dest_place, max_steps=240, tol=0.018, on_step=on_step)
-        self.set_gripper(closed=False, steps=60, on_step=on_step)
+        r5 = self.move_to_position(
+            dest_place,
+            max_steps=340,
+            tol=0.018,
+            on_step=on_step,
+            grasp_monitor=monitor,
+            ramp_steps=240,
+        )
+        total_steps += r5.steps_taken
+        max_f = max(max_f, r5.max_contact_force)
+        if not r5.success or self.emergency_stopped:
+            return ControlStepResult(
+                False,
+                total_steps,
+                r5.final_ee_pos,
+                max_f,
+                r5.aborted_reason or "placement_motion_failed",
+                grasp_state=monitor,
+            )
 
-        # 7. Retreat upward
-        r6 = self.move_to_position(dest_hover, max_steps=220, tol=0.022, on_step=on_step)
-        total_steps = r1.steps_taken + r2.steps_taken + r3.steps_taken + r4.steps_taken + r5.steps_taken + r6.steps_taken
-        max_f = max(r1.max_contact_force, r2.max_contact_force, r3.max_contact_force, r4.max_contact_force, r5.max_contact_force)
-        return ControlStepResult(r5.success and r6.success, total_steps, self.get_ee_position(), max_f)
+        self.set_gripper(closed=False, steps=80, on_step=on_step)
+        total_steps += 80
+
+        # 7. Retreat upward and verify sample arrival + detachment
+        r6 = self.move_to_position(dest_hover, max_steps=240, tol=0.022, on_step=on_step)
+        total_steps += r6.steps_taken
+        max_f = max(max_f, r6.max_contact_force)
+        if not r6.success:
+            return ControlStepResult(
+                False,
+                total_steps,
+                r6.final_ee_pos,
+                max_f,
+                r6.aborted_reason or "placement_retreat_failed",
+                grasp_state=monitor,
+            )
+
+        sample_end = self.get_body_position(body_name)
+        xy_err = float(np.hypot(sample_end[0] - dest_place[0], sample_end[1] - dest_place[1]))
+        opening_end = self.get_gripper_opening()
+        lf_end, rf_end = self.get_touch_forces()
+        detached = (
+            opening_end >= SAFETY_LIMITS.place_min_detachment_opening_m
+            and lf_end <= SAFETY_LIMITS.place_max_detachment_force_n
+            and rf_end <= SAFETY_LIMITS.place_max_detachment_force_n
+        )
+        arrived = xy_err <= SAFETY_LIMITS.place_max_sample_xy_error_m and sample_end[2] > WORKBENCH_Z
+        if not (detached and arrived):
+            return ControlStepResult(
+                False,
+                total_steps,
+                self.get_ee_position(),
+                max_f,
+                aborted_reason="placement_verification_failed",
+                grasp_state=monitor,
+            )
+
+        return ControlStepResult(True, total_steps, self.get_ee_position(), max_f, grasp_state=monitor)
