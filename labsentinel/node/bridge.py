@@ -22,10 +22,13 @@ from typing import Any, Callable, Dict, List, Optional
 import urllib.request
 import uuid
 
-from labsentinel.config import DATA_DIR
+from labsentinel.config import CONTAINER_SPECS, DATA_DIR
 
 SYNC_PENDING = "PENDING"
 SYNC_ACKED = "ACKED"
+
+ARM_JOINTS = ("j1_pan", "j2_lift", "j3_elbow", "j4_wrist_pitch", "j5_wrist_roll")
+GRIPPER_JOINTS = ("j_finger_left", "j_finger_right")
 
 
 @dataclass
@@ -192,23 +195,129 @@ def _default_http_post(url: str, body: Dict[str, Any], headers: Dict[str, str]) 
     return json.loads(urllib.request.urlopen(req, timeout=4).read().decode("utf-8"))
 
 
-def push_heartbeat_once(cfg: Optional[NodeConfig] = None) -> Dict[str, Any]:
-    """Send one authenticated outbound heartbeat from private node to backend."""
+def extract_telemetry_from_snapshot(snap: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Extract robot pos, joints, gripper state, and sample locations from a MuJoCo snapshot."""
+    if not snap:
+        return None
+    qpos = snap.get("qpos", {})
+    joints = {k: float(qpos[k][0]) for k in ARM_JOINTS if k in qpos and len(qpos[k]) >= 1}
+    gripper = {k: float(qpos[k][0]) for k in GRIPPER_JOINTS if k in qpos and len(qpos[k]) >= 1}
+    if gripper:
+        gripper["aperture_m"] = round(sum(gripper.values()), 5)
+    sample_locations: Dict[str, Any] = {}
+    for sid, spec in CONTAINER_SPECS.items():
+        fj = f"{spec['body']}_freejoint"
+        if fj in qpos and len(qpos[fj]) >= 7:
+            sample_locations[sid] = {
+                "body": spec["body"],
+                "kind": spec["kind"],
+                "reagent": spec["reagent"],
+                "color": spec["color"],
+                "pos": [float(v) for v in qpos[fj][:3]],
+                "quat": [float(v) for v in qpos[fj][3:7]],
+            }
+    telemetry: Dict[str, Any] = {
+        "sim_time": float(snap.get("sim_time", 0.0)),
+        "ncon": int(snap.get("ncon", 0)),
+        "joints": joints,
+        "gripper": gripper,
+        "sample_locations": sample_locations,
+    }
+    if "ee_pos" in snap:
+        telemetry["robot_pos"] = [float(v) for v in snap["ee_pos"][:3]]
+    return telemetry
+
+
+def register_node(
+    cfg: Optional[NodeConfig] = None,
+    sender: Optional[Callable[[str, Dict[str, Any], Dict[str, str]], Dict[str, Any]]] = None,
+    capabilities: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Register or update this private simulation node with the cloud backend."""
     cfg = cfg or NodeConfig()
     snap = read_local_studio_state()
-    status = "ONLINE" if snap is not None else "OFFLINE"
+    caps = capabilities or {"mujoco": True, "studio_sidecar": snap is not None, "joints": 7}
+    payload = {
+        "node_id": cfg.node_id,
+        "name": cfg.node_name,
+        "status": "ONLINE" if snap is not None else "REGISTERED",
+        "capabilities": caps,
+        "telemetry": extract_telemetry_from_snapshot(snap),
+    }
+    post_fn = sender or _default_http_post
+    return post_fn(
+        f"{cfg.backend_url.rstrip('/')}/api/nodes/register",
+        payload,
+        {"Content-Type": "application/json", "X-Node-Token": cfg.node_token},
+    )
+
+
+def push_heartbeat_once(
+    cfg: Optional[NodeConfig] = None,
+    snap: Optional[Dict[str, Any]] = None,
+    sender: Optional[Callable[[str, Dict[str, Any], Dict[str, str]], Dict[str, Any]]] = None,
+    status_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Send one authenticated outbound heartbeat from private node to backend."""
+    cfg = cfg or NodeConfig()
+    active_snap = snap if snap is not None else read_local_studio_state()
+    status = status_override or ("ONLINE" if active_snap is not None else "OFFLINE")
     payload = {
         "node_id": cfg.node_id,
         "name": cfg.node_name,
         "status": status,
-        "capabilities": {"mujoco": True, "studio_sidecar": snap is not None, "joints": 7},
-        "telemetry": {"sim_time": snap.get("sim_time", 0.0), "ncon": snap.get("ncon", 0)} if snap else None,
+        "capabilities": {"mujoco": True, "studio_sidecar": active_snap is not None, "joints": 7},
+        "telemetry": extract_telemetry_from_snapshot(active_snap),
     }
-    return _default_http_post(
-        f"{cfg.backend_url}/api/nodes/heartbeat",
+    post_fn = sender or _default_http_post
+    return post_fn(
+        f"{cfg.backend_url.rstrip('/')}/api/nodes/heartbeat",
         payload,
         {"Content-Type": "application/json", "X-Node-Token": cfg.node_token},
     )
+
+
+def enqueue_experiment_event(
+    journal: LocalNodeJournal,
+    node_id: str,
+    run_id: str,
+    status: str,
+    details: Optional[Dict[str, Any]] = None,
+    event_id: Optional[str] = None,
+) -> str:
+    """Record an experiment lifecycle event into the offline-capable SQLite journal."""
+    payload = {"run_id": run_id, "status": status, **(details or {})}
+    return journal.enqueue(node_id, "EXPERIMENT_EVENT", payload, event_id=event_id)
+
+
+def enqueue_fault_event(
+    journal: LocalNodeJournal,
+    node_id: str,
+    fault_code: str,
+    severity: str,
+    details: Optional[Dict[str, Any]] = None,
+    event_id: Optional[str] = None,
+) -> str:
+    """Record a fault detection event into the offline-capable SQLite journal."""
+    payload = {"fault_code": fault_code, "severity": severity, **(details or {})}
+    return journal.enqueue(node_id, "FAULT_EVENT", payload, event_id=event_id)
+
+
+def enqueue_safety_event(
+    journal: LocalNodeJournal,
+    node_id: str,
+    decision: str,
+    emergency_stop_active: bool,
+    details: Optional[Dict[str, Any]] = None,
+    event_id: Optional[str] = None,
+) -> str:
+    """Record a safety supervisor / E-Stop event into the offline-capable SQLite journal."""
+    payload = {
+        "decision": decision,
+        "emergency_stop_active": bool(emergency_stop_active),
+        **(details or {}),
+    }
+    return journal.enqueue(node_id, "SAFETY_EVENT", payload, event_id=event_id)
 
 
 def sync_pending_events(
@@ -249,3 +358,24 @@ def sync_pending_events(
         journal.mark_retry_failed([ev["event_id"] for ev in batch], str(exc))
         remaining = len(journal.pending_events(limit=1000))
         return {"sent": len(batch), "acked": 0, "pending": remaining, "error": str(exc)}
+
+
+def run_sync_with_retry(
+    cfg: Optional[NodeConfig] = None,
+    journal: Optional[LocalNodeJournal] = None,
+    sender: Optional[Callable[[str, Dict[str, Any], Dict[str, str]], Dict[str, Any]]] = None,
+    max_attempts: int = 3,
+    backoff_s: float = 0.5,
+    batch_size: int = 50,
+) -> Dict[str, Any]:
+    """Retry pending journal sync with backoff until ACKed or max_attempts exhausted."""
+    last_res: Dict[str, Any] = {"sent": 0, "acked": 0, "pending": 0}
+    for attempt in range(1, max(1, max_attempts) + 1):
+        last_res = sync_pending_events(cfg=cfg, journal=journal, sender=sender, batch_size=batch_size)
+        if "error" not in last_res:
+            last_res["attempts"] = attempt
+            return last_res
+        if attempt < max_attempts and backoff_s > 0:
+            time.sleep(backoff_s * attempt)
+    last_res["attempts"] = max(1, max_attempts)
+    return last_res

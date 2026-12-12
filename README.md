@@ -214,6 +214,9 @@ npm run dev
 | [BENCHMARK_PROTOCOL.md](BENCHMARK_PROTOCOL.md) | Baselines `B0`–`B5`, experiments `E1`–`E8` & bootstrap CIs |
 | [DATABASE_SCHEMA.md](DATABASE_SCHEMA.md) | SQLAlchemy 2.x Neon PostgreSQL + SQLite & offline node journal schema |
 | [DEPLOYMENT_GUIDE.md](DEPLOYMENT_GUIDE.md) | Zero-cost Render Docker + Neon PostgreSQL deployment & migration guide |
+| [ROBOTICS_ARCHITECTURE.md](ROBOTICS_ARCHITECTURE.md) | 7-DOF MuJoCo robotics, clearance, grasp/slip, and `SafetySupervisor` |
+| [HYBRID_DEPLOYMENT.md](HYBRID_DEPLOYMENT.md) | Hybrid Cloud + Private Windows MuJoCo Node setup & offline sync |
+| [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | Windows & cloud troubleshooting for auth, CORS, WebSocket, and sync |
 | [DIGITAL_TWIN_UPGRADE_PLAN.md](DIGITAL_TWIN_UPGRADE_PLAN.md) | Inspection & upgrade plan for photorealistic 3D Digital Twin |
 | [DIGITAL_TWIN_IMPLEMENTATION.md](DIGITAL_TWIN_IMPLEMENTATION.md) | Implemented PBR materials, cameras, synchronization & test results |
 | [LIMITATIONS.md](LIMITATIONS.md) | Explicit simulation & perception boundaries |

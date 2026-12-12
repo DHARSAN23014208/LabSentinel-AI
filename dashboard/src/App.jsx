@@ -40,9 +40,10 @@ function PlotlyChart({ data, layout, style }) {
 
 export default function App() {
   const [user, setUser] = useState(getStoredUser())
-  const [username, setUsername] = useState('operator')
-  const [password, setPassword] = useState('Operator!2026')
+  const [username, setUsername] = useState('')
+  const [password, setPassword] = useState('')
   const [authErr, setAuthErr] = useState('')
+  const [cloudConnected, setCloudConnected] = useState(false)
 
   const [page, setPage] = useState('overview')
   const [state, setState] = useState(null)
@@ -92,6 +93,7 @@ export default function App() {
       setExperiments(exps)
       setSamples(smps)
       setAuditRows(aud)
+      setCloudConnected(true)
       if (user?.role === 'Administrator') {
         const [us, ss] = await Promise.all([apiFetch('/api/admin/users'), apiFetch('/api/admin/sessions')])
         setAdminUsers(us)
@@ -99,6 +101,7 @@ export default function App() {
       }
       setErrorMsg('')
     } catch (e) {
+      setCloudConnected(false)
       setErrorMsg(e.message)
     }
   }
@@ -144,7 +147,10 @@ export default function App() {
 
   const canControlRobot = user && ['Administrator', 'Researcher', 'Operator'].includes(user.role)
   const canBenchmark = user && ['Administrator', 'Researcher'].includes(user.role)
-  const nodeOnline = Boolean(liveTwin?.studio_connected)
+  const studioOnline = Boolean(liveTwin?.studio_connected)
+  const hybridOnline = Boolean(liveTwin?.remote_node_connected)
+  const nodeOnline = studioOnline || hybridOnline || liveTwin?.node_status === 'ONLINE'
+  const nodeLabel = studioOnline ? 'Connected (Local Studio)' : (hybridOnline ? 'Connected (Hybrid Node)' : 'Disconnected')
 
   if (!user) {
     return (
@@ -155,9 +161,9 @@ export default function App() {
           {authErr && <div className="err-banner">{authErr}</div>}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <label style={{ fontSize: 12, color: 'var(--muted)' }}>Username</label>
-            <input value={username} onChange={e => setUsername(e.target.value)} required />
+            <input value={username} onChange={e => setUsername(e.target.value)} placeholder="operator" required />
             <label style={{ fontSize: 12, color: 'var(--muted)' }}>Password</label>
-            <input type="password" value={password} onChange={e => setPassword(e.target.value)} required />
+            <input type="password" value={password} onChange={e => setPassword(e.target.value)} placeholder="Enter password" required />
             <button className="primary" type="submit" style={{ marginTop: 6 }}>Sign In</button>
           </div>
           <div style={{ marginTop: 14, fontSize: 11, color: 'var(--muted)' }}>
@@ -174,6 +180,9 @@ export default function App() {
   const rec = ep?.recovery_outcome
   const ver = ep?.verification_result
   const bench = state?.benchmark
+  const estopActive = Boolean(state?.emergency_stop_active || liveTwin?.emergency_stop_active || safety?.decision === 'EMERGENCY_STOP')
+  const faultDetected = Boolean(diag?.failure_detected)
+  const expStatusLabel = busy ? 'Running' : (ep ? 'Completed' : 'Idle')
 
   return (
     <div className="layout">
@@ -197,8 +206,20 @@ export default function App() {
             <h2 style={{ margin: '2px 0 0 0', fontSize: 18 }}>{PAGES.find(p => p.id === page)?.label}</h2>
           </div>
           <div className="controls">
+            <span className={`badge ${cloudConnected ? 'ok' : 'err'}`}>
+              Cloud: {cloudConnected ? 'Connected' : 'Disconnected'}
+            </span>
             <span className={`badge ${nodeOnline ? 'ok' : 'err'}`}>
-              Sim Node: {liveTwin?.node_status || 'OFFLINE'}
+              Sim Node: {nodeLabel}
+            </span>
+            <span className={`badge ${busy ? 'warn' : 'info'}`}>
+              Experiment: {expStatusLabel}
+            </span>
+            {faultDetected && (
+              <span className="badge err">Fault Detected: {diag.fault_code}</span>
+            )}
+            <span className={`badge ${estopActive ? 'err' : 'ok'}`}>
+              E-Stop: {estopActive ? 'ACTIVE' : 'Clear'}
             </span>
             <span className="badge purple">{user.username} ({user.role})</span>
             <button className="secondary" onClick={loadAll}>Refresh</button>
@@ -215,11 +236,11 @@ export default function App() {
         {page === 'overview' && (
           <>
             <div className="grid">
-              <div className="card"><h3>Simulation Node</h3><div className="metric">{liveTwin?.node_status || 'OFFLINE'}</div></div>
-              <div className="card"><h3>Experiments</h3><div className="metric">{state?.experiments_count ?? 0}</div></div>
-              <div className="card"><h3>Registered Samples</h3><div className="metric">{samples.length}</div></div>
-              <div className="card"><h3>Latest Fault</h3><div className="metric">{diag ? (diag.failure_detected ? diag.fault_code : 'NOMINAL') : 'Unavailable'}</div></div>
-              <div className="card"><h3>Safety Status</h3><div className="metric" style={{ fontSize: 17 }}>{safety?.decision || 'NOMINAL_GUARD'}</div></div>
+              <div className="card"><h3>Cloud Backend</h3><div className="metric">{cloudConnected ? 'Connected' : 'Disconnected'}</div></div>
+              <div className="card"><h3>Simulation Node</h3><div className="metric" style={{ fontSize: 16 }}>{nodeLabel}</div></div>
+              <div className="card"><h3>Experiment Status</h3><div className="metric" style={{ fontSize: 17 }}>{expStatusLabel}</div></div>
+              <div className="card"><h3>Latest Fault</h3><div className="metric">{diag ? (diag.failure_detected ? `FAULT: ${diag.fault_code}` : 'NOMINAL') : 'Unavailable'}</div></div>
+              <div className="card"><h3>E-Stop / Safety</h3><div className="metric" style={{ fontSize: 17 }}>{estopActive ? 'E-STOP ACTIVE' : (safety?.decision || 'NOMINAL_GUARD')}</div></div>
             </div>
             <div className="card">
               <h3>Recent Episode Activity</h3>

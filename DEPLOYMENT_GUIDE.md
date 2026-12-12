@@ -60,7 +60,7 @@ Expected response: `status: ok`, `service: LabSentinel AI`.
 | `LABSENTINEL_REQUIRE_DATABASE_URL` | `"true"` on Render to fail fast if `DATABASE_URL` is missing. |
 | `LABSENTINEL_SECRET_KEY` | 32+ byte random secret for signing session tokens (`generateValue: true`). |
 | `LABSENTINEL_NODE_TOKEN` | Shared secret for private simulation node heartbeats & event sync (`generateValue: true`). |
-| `LABSENTINEL_CORS_ORIGINS` | Comma-separated allowed origins (e.g. `https://labsentinel.onrender.com`). |
+| `LABSENTINEL_CORS_ORIGINS` | Comma-separated allowed origins, no `*` wildcard (e.g. `https://labsentinel-bhhe.onrender.com,http://localhost:5173`). |
 | `LABSENTINEL_ADMIN_PASS` / `RESEARCHER` / `OPERATOR` / `VIEWER` | Initial passwords on fresh DB bootstrap. |
 
 ---

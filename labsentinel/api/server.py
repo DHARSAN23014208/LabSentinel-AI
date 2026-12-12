@@ -21,8 +21,10 @@ from pydantic import BaseModel, Field
 from labsentinel.benchmark.evaluator import run_tracesafe_benchmark
 from labsentinel.config import ARTIFACTS_DIR, CONTAINER_SPECS, DB_PATH, PROJECT_ROOT, SAFETY_LIMITS, STATIONS
 from labsentinel.faults.catalog import FAULT_CATALOG, Severity
+from labsentinel.integrity.database import node_events_table
 from labsentinel.integrity.ledger import SampleState
 from labsentinel.integrity.platform_store import PlatformStore
+from sqlalchemy import select
 from labsentinel.node.bridge import read_local_studio_state
 from labsentinel.orchestrator import LabSentinelOrchestrator
 from labsentinel.safety.supervisor import SafetySupervisor
@@ -43,7 +45,7 @@ from labsentinel.sim.robot_control import RobotController
 _CORS_ORIGINS = [
     o.strip()
     for o in os.environ.get("LABSENTINEL_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
-    if o.strip()
+    if o.strip() and o.strip() != "*"
 ]
 
 app = FastAPI(title="LabSentinel AI Platform API", version="0.3.0")
@@ -292,6 +294,7 @@ def get_state(_: Dict[str, Any] = Depends(require_perm("read"))) -> Dict[str, An
         ],
         "experiments_count": len(exps),
         "nodes": nodes,
+        "emergency_stop_active": _backend_supervisor.emergency_stop_active,
         "benchmark": bench,
     }
 
@@ -317,14 +320,34 @@ def get_live_twin(_: Dict[str, Any] = Depends(require_perm("read"))) -> Dict[str
                     "quat": snap["qpos"][fj][3:7],
                 }
     nodes = _store.list_nodes()
+    remote_node = next((n for n in nodes if n.get("status") == "ONLINE" and n.get("latest_telemetry")), None)
+    remote_tel = remote_node.get("latest_telemetry") if remote_node else None
+    if not objects and remote_tel and isinstance(remote_tel.get("sample_locations"), dict):
+        objects = remote_tel["sample_locations"]
+    joints = (
+        {
+            k: snap["qpos"][k][0]
+            for k in ("j1_pan", "j2_lift", "j3_elbow", "j4_wrist_pitch", "j5_wrist_roll", "j_finger_left", "j_finger_right")
+            if k in snap.get("qpos", {})
+        }
+        if snap
+        else {**(remote_tel.get("joints", {}) if remote_tel else {}), **(remote_tel.get("gripper", {}) if remote_tel else {})}
+    )
     node_status = "ONLINE" if snap is not None else (nodes[0]["status"] if nodes else "OFFLINE")
     return {
         "studio_connected": snap is not None,
+        "remote_node_connected": remote_node is not None,
+        "node_id": remote_node["node_id"] if remote_node else ("local-mujoco-workstation" if snap is not None else None),
+        "node_name": remote_node["name"] if remote_node else ("Local MuJoCo Studio Node" if snap is not None else None),
+        "last_heartbeat": remote_node["last_heartbeat"] if remote_node else None,
         "node_status": node_status,
         "studio_viewer_url": "http://localhost:8080/",
-        "sim_time": snap.get("sim_time", 0.0) if snap else None,
-        "joints": {k: snap["qpos"][k][0] for k in ("j1_pan", "j2_lift", "j3_elbow", "j4_wrist_pitch", "j5_wrist_roll", "j_finger_left", "j_finger_right") if snap and k in snap.get("qpos", {})},
-        "ncon": snap.get("ncon", 0) if snap else None,
+        "sim_time": snap.get("sim_time", 0.0) if snap else (remote_tel.get("sim_time") if remote_tel else None),
+        "joints": joints,
+        "gripper": remote_tel.get("gripper") if remote_tel else None,
+        "robot_pos": remote_tel.get("robot_pos") if remote_tel else None,
+        "ncon": snap.get("ncon", 0) if snap else (remote_tel.get("ncon") if remote_tel else None),
+        "emergency_stop_active": _backend_supervisor.emergency_stop_active,
         "objects": objects,
         "stations": STATIONS,
         "camera_presets": CAMERA_PRESETS,
@@ -521,6 +544,17 @@ def get_audit(run_id: str, sample_id: Optional[str] = None, _: Dict[str, Any] = 
     return _orchestrator.ledger.get_audit_trail(run_id, sample_id=sample_id)
 
 
+@app.post("/api/nodes/register")
+def register_node_endpoint(req: NodeHeartbeatRequest, request: Request) -> Dict[str, Any]:
+    ntoken = request.headers.get("X-Node-Token")
+    if not verify_node_token(ntoken):
+        _store.log_audit(req.node_id, "NODE", "SECURITY", "NODE_AUTH_FAILED", outcome="DENIED")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid node token")
+    _store.upsert_node(req.node_id, req.name, req.status, req.capabilities, req.telemetry)
+    _store.log_audit(req.node_id, "NODE", "NODE", "NODE_REGISTERED", target=req.node_id, details={"status": req.status})
+    return {"ok": True, "node_id": req.node_id, "status": req.status}
+
+
 @app.post("/api/nodes/heartbeat")
 def node_heartbeat(req: NodeHeartbeatRequest, request: Request) -> Dict[str, Any]:
     ntoken = request.headers.get("X-Node-Token")
@@ -544,6 +578,27 @@ def ingest_node_events(req: NodeEventsBatchRequest, request: Request) -> Dict[st
 @app.get("/api/nodes")
 def list_nodes(_: Dict[str, Any] = Depends(require_perm("read"))) -> List[Dict[str, Any]]:
     return _store.list_nodes()
+
+
+@app.get("/api/nodes/{node_id}/events")
+def list_node_events(node_id: str, limit: int = 100, _: Dict[str, Any] = Depends(require_perm("read"))) -> List[Dict[str, Any]]:
+    with _store.engine.connect() as conn:
+        rows = (
+            conn.execute(
+                select(node_events_table)
+                .where(node_events_table.c.node_id == node_id)
+                .order_by(node_events_table.c.timestamp.desc())
+                .limit(min(limit, 500))
+            )
+            .mappings()
+            .all()
+        )
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["payload"] = json.loads(d.pop("payload_json"))
+            out.append(d)
+        return out
 
 
 @app.get("/api/admin/users")
@@ -596,8 +651,23 @@ def admin_config(_: Dict[str, Any] = Depends(require_perm("admin"))) -> Dict[str
     }
 
 
+def _is_ws_origin_allowed(ws: WebSocket) -> bool:
+    origin = ws.headers.get("origin")
+    if not origin:
+        return True
+    if origin in _CORS_ORIGINS:
+        return True
+    host = ws.headers.get("host", "")
+    if host and origin in (f"https://{host}", f"http://{host}"):
+        return True
+    return False
+
+
 @app.websocket("/ws/live")
 async def websocket_live(ws: WebSocket, token: Optional[str] = Query(default=None)) -> None:
+    if not _is_ws_origin_allowed(ws):
+        await ws.close(code=1008)
+        return
     payload = verify_signed_token(token) if token else None
     if not payload or not _store.is_session_valid(str(payload.get("sid", ""))):
         await ws.close(code=1008)

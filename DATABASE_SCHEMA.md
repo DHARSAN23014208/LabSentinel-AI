@@ -27,3 +27,7 @@ Stored locally in SQLite (`data/node_journal.db` by default, configurable via `L
 
 - **`node_event_journal`** (PK `event_id`, indexed on `(sync_status, created_at ASC)`):
   `event_id`, `node_id`, `event_type`, `timestamp`, `payload_json`, `sync_status` (`PENDING|ACKED`), `retry_count`, `last_error`, `created_at`, `acked_at`.
+
+## Windows Local Paths
+- Local ledger & platform DB (when `DATABASE_URL` is unset): `data\labsentinel_ledger.db` (override via `LABSENTINEL_DB_PATH`).
+- Local private node offline journal: `data\node_journal.db` (override via `LABSENTINEL_NODE_JOURNAL_PATH`).

@@ -146,8 +146,8 @@ class LabSentinelOrchestrator:
         )
         record_step("DISPENSE_REAGENT", expected_xy=STATIONS["dispensing"][:2])
 
-        # Stage 3: Transfer TUBE_01 to mixing and mix
-        r_mix_move = controller.pick_and_place("tube_01", "mixing")
+        # Stage 3: Transfer TUBE_01 to mixing and mix (clear of BEAKER_01 at mixing center)
+        r_mix_move = controller.pick_and_place("tube_01", "mixing", place_offset=(-0.06, -0.04, 0.055))
         mixed_frac = process_engine.mix("TUBE_01", duration_s=2.0, target_rpm=600.0)
         self.ledger.record_operation(
             run_id,
